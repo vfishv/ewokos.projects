@@ -32,6 +32,7 @@
 #define KUDACC_VERSION "0.1.0"
 #define ARCH_NV 87
 #define ARCH_QC 690
+#define ARCH_VK KFATBIN_ARCH_VK
 
 enum mode { MODE_KFATBIN, MODE_CUBIN, MODE_FATBIN, MODE_E };
 
@@ -41,7 +42,7 @@ struct opts {
     const char *input;
     const char *output;
     int mode;
-    int want_nv, want_qc, target_set;
+    int want_nv, want_qc, want_vk, target_set;
     int keep, verbose, dryrun;
     const char *std;
     const char *extra[MAX_EXTRA];   /* forwarded to cpp: -I/-D/-U/-Xcompiler */
@@ -252,10 +253,13 @@ static void parse_gencode(const char *v)
 static void parse_target(struct opts *o, const char *v)
 {
     o->target_set = 1;
-    if (!strcmp(v, "orin.nano"))      { o->want_nv = 1; o->want_qc = 0; }
-    else if (!strcmp(v, "qcom8gen3")) { o->want_nv = 0; o->want_qc = 1; }
-    else if (!strcmp(v, "all"))       { o->want_nv = 1; o->want_qc = 1; }
-    else die("unknown --target '%s' (qcom8gen3 | orin.nano | all)", v);
+    if (!strcmp(v, "orin.nano"))      { o->want_nv = 1; o->want_qc = 0; o->want_vk = 0; }
+    else if (!strcmp(v, "qcom8gen3")) { o->want_nv = 0; o->want_qc = 1; o->want_vk = 0; }
+    else if (!strcmp(v, "vulkan") || !strcmp(v, "lisuan")) {
+        o->want_nv = 0; o->want_qc = 0; o->want_vk = 1;
+    }
+    else if (!strcmp(v, "all"))       { o->want_nv = 1; o->want_qc = 1; o->want_vk = 0; }
+    else die("unknown --target '%s' (qcom8gen3 | orin.nano | vulkan | lisuan | all)", v);
 }
 
 static void parse_args(int argc, char **argv, struct opts *o)
@@ -390,12 +394,12 @@ int main(int argc, char **argv)
 {
     struct opts o;
     const char *dir;
-    char incdir[PATH_MAX], nvpath[PATH_MAX], qcpath[PATH_MAX];
+    char incdir[PATH_MAX], nvpath[PATH_MAX], qcpath[PATH_MAX], vkpath[PATH_MAX];
     char work[PATH_MAX], base[128];
-    char pp[PATH_MAX], kmeta[PATH_MAX], cubin[PATH_MAX], q8b[PATH_MAX];
+    char pp[PATH_MAX], kmeta[PATH_MAX], cubin[PATH_MAX], q8b[PATH_MAX], kvk[PATH_MAX];
     char defout[256];
-    uint8_t *src, *sc, *nv_img = NULL, *qc_img = NULL;
-    size_t src_n = 0, sc_n = 0, nv_n = 0, qc_n = 0;
+    uint8_t *src, *sc, *nv_img = NULL, *qc_img = NULL, *vk_img = NULL;
+    size_t src_n = 0, sc_n = 0, nv_n = 0, qc_n = 0, vk_n = 0;
     kfe_program *prog;
     char err[512];
     int st;
@@ -407,6 +411,7 @@ int main(int argc, char **argv)
     snprintf(incdir, sizeof incdir, "%s/../include", dir);
     snprintf(nvpath, sizeof nvpath, "%s/kudacc-nv", dir);
     snprintf(qcpath, sizeof qcpath, "%s/kudacc-qc", dir);
+    snprintf(vkpath, sizeof vkpath, "%s/kudacc-vk", dir);
 
     base_name(o.input, base, sizeof base);
     if (o.keep) snprintf(work, sizeof work, ".");
@@ -418,6 +423,7 @@ int main(int argc, char **argv)
     snprintf(kmeta, sizeof kmeta, "%s/%s.kmeta", work, base);
     snprintf(cubin, sizeof cubin, "%s/%s.cubin", work, base);
     snprintf(q8b, sizeof q8b, "%s/%s.q8b", work, base);
+    snprintf(kvk, sizeof kvk, "%s/%s.kvk", work, base);
 
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
      * deliberately NOT defined: kudacc always compiles the GPU branch. */
@@ -506,6 +512,15 @@ int main(int argc, char **argv)
         if (st != 0) die("kudacc-qc failed (status %d)", st);
         if (!o.dryrun) qc_img = read_file(q8b, &qc_n);
     }
+    if (o.want_vk) {
+        const char *av[5];
+        if (!o.dryrun && access(vkpath, X_OK) != 0)
+            die("backend %s not found (build it: make bin/kudacc-vk)", vkpath);
+        av[0] = vkpath; av[1] = kmeta; av[2] = "-o"; av[3] = kvk; av[4] = NULL;
+        st = run_cmd((char *const *)av, &o);
+        if (st != 0) die("kudacc-vk failed (status %d)", st);
+        if (!o.dryrun) vk_img = read_file(kvk, &vk_n);
+    }
 
     /* phase 5: container + output */
     if (!o.output) {
@@ -524,7 +539,7 @@ int main(int argc, char **argv)
             write_file(o.output, w, wn);
             free(w);
         } else {
-            struct kudacc_image images[2];
+            struct kudacc_image images[3];
             size_t pn = 0;
             uint8_t *packed;
             int ni = 0;
@@ -542,6 +557,13 @@ int main(int argc, char **argv)
                 images[ni].size = qc_n;
                 ni++;
             }
+            if (vk_img) {
+                images[ni].arch = ARCH_VK;
+                images[ni].kind = KFATBIN_KIND_VK;
+                images[ni].data = vk_img;
+                images[ni].size = vk_n;
+                ni++;
+            }
             packed = kudacc_kfatbin_pack(images, ni, &pn);
             if (!packed) die("kfatbin pack failed");
             write_file(o.output, packed, pn);
@@ -557,6 +579,7 @@ int main(int argc, char **argv)
         unlink(kmeta);
         if (nv_img) unlink(cubin);
         if (qc_img) unlink(q8b);
+        if (vk_img) unlink(kvk);
         rmdir(work);
     } else if (o.keep && !o.dryrun && o.verbose) {
         fprintf(stderr, "# intermediates kept in %s\n", work);
@@ -565,6 +588,7 @@ int main(int argc, char **argv)
     free(sc);
     free(nv_img);
     free(qc_img);
+    free(vk_img);
     kfe_program_free(prog);
     return 0;
 }

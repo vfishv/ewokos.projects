@@ -66,6 +66,10 @@ bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) \
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC)
 
+bin/kudacc-vk: backends/vk/main.c src/kmeta.h src/vk_kuda_image.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/vk/main.c
+
 bin/kudacc-nv: backends/nv/main.c src/kmeta.h \
                $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
                $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
