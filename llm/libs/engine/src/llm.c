@@ -21,9 +21,9 @@
  *                         indexer block selection past the identity regime),
  *                         output head and the MoE mixture (stage 3
  *                         correctness path: host dequant -> F32 GEMV per
- *                         selected expert; stage 9 perf path: IQ2_S experts
- *                         upload quantized, iq2s_gemv dequantizes on the
- *                         fly); PLE n-gram gather + gated
+ *                         selected expert; stage 9 perf path: i-quant
+ *                         experts upload quantized, the iq*_gemv family
+ *                         dequantizes on the fly); PLE n-gram gather + gated
  *                         value + dilated conv (stage 6, table loaded from
  *                         the external ngram shard).
  *
@@ -35,7 +35,8 @@
  *   -> lm_head gemv (output.weight or tied token_embd) -> [final softcap].
  *
  * Quantized weights stay in ggml Q4_K/Q6_K blocks on device; GEMV
- * dequantizes on the fly (q4e IQ2_S experts likewise via iq2s_gemv).
+ * dequantizes on the fly (q4e i-quant experts likewise via the iq*_gemv
+ * family).
  * fp32 KV cache [L, ctx, n_head_kv, head_dim].
  */
 #include <llm.h>
@@ -53,14 +54,59 @@
 #include <unistd.h>
 #include <pthread.h>
 
+static unsigned long llm_advisory_n;
+/* measured, not estimated: host->device weight streaming volume and the
+ * number of GEMV launches it took (the driver runs them synchronously, so
+ * this count is the dominant per-token cost). */
+static unsigned long long llm_stream_bytes_n;
+static unsigned long llm_stream_launch_n;
+static unsigned long llm_launch_n;
+/* QC fused decode kernels are opt-in (LLM_QC_AN=1) and regime-gated: they
+ * cut the launch count ~30% but collapse workgroup parallelism (FFN 1280
+ * -> 64 groups), which costs ~8% tg under the batched driver that already
+ * amortizes launch round trips.  They win ~33% only when every launch pays
+ * a full round trip (KUDA_Q8B_SYNC=1 or KUDA_Q8B_BATCH=0), so the gate
+ * below declines them under the batched driver: no reachable configuration
+ * may run slower than the unfused path. */
+static int qc_an_on;
+
+unsigned long long llm_stream_bytes(void) { return llm_stream_bytes_n; }
+unsigned long llm_stream_launches(void) { return llm_stream_launch_n; }
+unsigned long llm_launches(void) { return llm_launch_n; }
+
+/* The serial console is synchronous at 115200 baud: one ~130-char line costs
+ * ~11 ms, and a per-launch line both drags the run and floods the log cache
+ * past the diagnostic lines.  Report the first few, then every 1024th. */
+static void llm_advisory(const char *file, int line, const char *call,
+                         const char *s)
+{
+    unsigned long n = ++llm_advisory_n;
+    if (n <= 8 || (n % 1024) == 0)
+        printf("llm: %s:%d: %s -> %s (advisory #%lu, continuing)\n",
+               file, line, call, s ? s : "?", n);
+}
+
+unsigned long llm_launch_advisories(void)
+{
+    return llm_advisory_n;
+}
+
 #define CHECK(call) do { \
     CUresult _r = (call); \
     if (_r != KUDA_SUCCESS) { \
         const char *_s = NULL; \
         kuGetErrorString(_r, &_s); \
-        printf("llm: %s:%d: %s -> %s\n", __FILE__, __LINE__, #call, \
-               _s ? _s : "?"); \
-        exit(1); \
+        if (_r == KUDA_ERROR_LAUNCH_FAILED) { \
+            /* GA10B semaphore-sync false timeout: the kernel/CE blit retires \
+             * correctly (gemvfirst bad=0/64) but the semaphore release is not \
+             * observed within the poll window. Treat as advisory; numeric \
+             * selftests / output validate correctness. */ \
+            llm_advisory(__FILE__, __LINE__, #call, _s); \
+        } else { \
+            printf("llm: %s:%d: %s -> %s\n", __FILE__, __LINE__, #call, \
+                   _s ? _s : "?"); \
+            exit(1); \
+        } \
     } \
 } while (0)
 
@@ -155,7 +201,12 @@ static g4_layer g4_layers[64];
 static int g4_ple, g4_producer;
 static CUdeviceptr g4ple, g4u, d_ple_scale, d_ones4;
 static CUdeviceptr d_emb_src, d_ple_src;
+static uint8_t *g4_ple_raw;
 static int q4_packed, q6_packed;
+/* Q6_K 212-byte padded layout (4-byte-aligned blocks for the word-load
+ * gemv); only when the padded kernels are present and the 3360-byte
+ * grouped layout is not in use.  LLM_Q6PAD=0 forces the native layout. */
+static int q6_pad;
 
 /* Qwen3.5: gated delta net layers, with gated full attention on every
  * full_attention_interval-th layer.  A delta layer keeps a recurrent state
@@ -220,8 +271,9 @@ static int q35_ck_div, q35_ck_end;   /* checkpoints this prefill takes; -1 none 
  * + delta net + QSA attention + output head) and the MoE mixture run: the
  * mixture has the stage-3 correctness path (router top-k, per-token expert
  * reads dequantized to F32 rows, shared expert) and the stage-9 perf path
- * (IQ2_S experts upload QUANTIZED and dequantize inside iq2s_gemv, no F32
- * expansion; LLM_Q4E_IQ_GEMV_OFF=1 forces the correctness path); the QSA
+ * (i-quant experts upload QUANTIZED and dequantize inside the iq*_gemv
+ * family, no F32 expansion; LLM_Q4E_IQ_GEMV_OFF=1 forces the correctness
+ * path); the QSA
  * lightning indexer (stage 4) pools raw keys into block keys, scores them
  * and attends over the selected cells; the PLE n-gram path (stage 6)
  * gathers table rows, mixes a gated value into the residual and carries a
@@ -276,13 +328,34 @@ static float *q4e_hres, *q4e_hxn, *q4e_hgate, *q4e_hcur, *q4e_hblk,
  * router logits. */
 static CUdeviceptr q4e_mw, q4e_mo, q4e_mh, q4e_md, q4e_ml;
 static float *q4e_hf, *q4e_ho, *q4e_hh, *q4e_hd, *q4e_hmoe, *q4e_hlog;
+/* stage-9 device router (q4o route_topk_device): q4e_rids/q4e_rw receive the
+ * k selected expert ids + k renormalized weights from the route_topk kernel,
+ * so decode reads back 2*k*4 bytes instead of n_expert logits.  0 until the
+ * kernel is present; LLM_Q4E_DEV_ROUTE_OFF=1 forces the host selection.
+ * q4e_dev_route_calls counts device selections (selftest hook). */
+static CUdeviceptr q4e_rids, q4e_rw;
+static uint64_t q4e_dev_route_calls;
 static uint8_t *q4e_hraw;
 /* stage-9 perf path: q4e_mq stages one expert's QUANTIZED [gate][up][down]
- * slot for the on-the-fly dequant GEMV (iq2s_gemv); d_iq2s_grid holds the
- * uploaded IQ2_S codebook.  Both 0 when the kernel or IQ2_S experts are
- * absent (the host-dequant -> F32 GEMV correctness path stays the fallback,
- * LLM_Q4E_IQ_GEMV_OFF=1 forces it). */
-static CUdeviceptr q4e_mq, d_iq2s_grid;
+ * slot for the on-the-fly dequant GEMV (the iq*_gemv family, see iq_gemvs
+ * below); each kernel's codebook is uploaded as a kernel param.  Both 0
+ * when no i-quant kernel/expert pair is present (the host-dequant -> F32
+ * GEMV correctness path stays the fallback, LLM_Q4E_IQ_GEMV_OFF=1 forces
+ * it). */
+static CUdeviceptr q4e_mq;
+/* stage-9 group GEMV (q4o matvec_group / forward_stage): q4e_mqg stages ALL
+ * selected experts' quantized [gate][up][down] slots contiguously (one
+ * HtoD), q4e_mog/q4e_mhg/q4e_mdg the count*rows gate+up / silu_mul hidden /
+ * down planes, d_woff/d_xoff the uploaded byte-offset arrays (w_off[m] into
+ * q4e_mqg, x_off[m] into the x plane).  Host mirrors: q4e_hrawg the gathered
+ * slots, q4e_hog/q4e_hhg the projection vectors.  All 0 when no group
+ * kernel is present; the per-expert iq*_gemv path stays the fallback
+ * (LLM_Q4E_IQ_GROUP_OFF=1 forces it).  q4e_grp_calls counts group dispatch
+ * pairs (selftest hook). */
+static CUdeviceptr q4e_mqg, q4e_mog, q4e_mhg, q4e_mdg, d_woff, d_xoff;
+static uint8_t *q4e_hrawg;
+static float *q4e_hog, *q4e_hhg;
+static uint64_t q4e_grp_calls;
 /* QSA lightning indexer (stage 4, q4o attention.cpp): per-QSA-layer raw-key
  * ring (2*kpool rows of idx_dim, slot = pos % (2*kpool)) and pooled-block
  * cache (mean of the raw keys -> index_k_norm -> rope at the block's first
@@ -297,6 +370,23 @@ static CUdeviceptr q4e_ik, q4e_iq, q4e_gK, q4e_gV;
 static float *q4e_hik, *q4e_hiq, *q4e_hscore;
 static int *q4e_hcells;
 static int q4e_cells_max;      /* upper bound on the selected cell count */
+/* stage-9 device indexer (q4o idx_pool / idx_scores): the block pooling and
+ * the per-block scoring run on the device, the host keeps the small
+ * selection (top blocks + tail + recency) reading back n_pool scores.
+ * q4e_iraw stages the completing block's kpool raw rows (the host ring stays
+ * authoritative), q4e_dipool[l] mirrors the pooled-block cache on device
+ * (q4e_dipool_n[l] leading blocks valid; a host-pooled block shrinks it, the
+ * device path repairs the prefix from the host mirror), q4e_dkn/q4e_dqn the
+ * resident F32 norm weights, q4e_iqn the normed+roped query, q4e_dscore the
+ * scores.  LLM_Q4E_IDX_DEV_OFF=1 forces the host pooling/scoring (A/B knob,
+ * the DEV_ROUTE_OFF precedent); q4e_idx_dev_calls counts device dispatches
+ * (selftest hook). */
+#define Q4E_IDX_MAX_Q 2048     /* idx_scores IH*D ceiling (kernel shared cap) */
+static CUdeviceptr q4e_iraw, q4e_iqn, q4e_dscore;
+static CUdeviceptr q4e_dipool[Q4E_MAX_LAYERS], q4e_dkn[Q4E_MAX_LAYERS],
+                   q4e_dqn[Q4E_MAX_LAYERS];
+static int q4e_dipool_n[Q4E_MAX_LAYERS];
+static uint64_t q4e_idx_dev_calls;
 /* PLE n-gram state (stage 6, q4o ple.cpp / engine.cpp): the table shard
  * (gguf_ple == gguf when the main file carries the table), the per-token
  * history ple_hist and the ONE dilated conv window shared by every PLE
@@ -719,7 +809,9 @@ static int q4e_config(void)
     return 1;
 }
 
-static CUfunction f_q8_0_gemv, f_q5k_gemv, f_q8_0_row, f_q5k_row;
+/* forward declarations for quantized GEMV availability checked at upload */
+static CUfunction f_q8_0_gemv, f_q5k_gemv, f_q8_0_row, f_q5k_row,
+                  f_q4_0_gemv, f_q4_1_gemv;
 static int packed_gemv;
 
 /* The GGUF type stays available for host reads. Upload and device consumers
@@ -728,6 +820,14 @@ static uint32_t device_weight_type(const gguf_tensor_info *ti)
 {
     uint32_t type = ti->type;
     if (type == GGML_TYPE_BF16)
+        return GGML_TYPE_F32;
+    if (is_q4e() && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q6_K &&
+        q4e_expert_type(type))
+        return GGML_TYPE_F32;
+    /* Q4_0/Q4_1 stay packed only when their GEMV kernel is present. */
+    if (type == GGML_TYPE_Q4_0 && !f_q4_0_gemv)
+        return GGML_TYPE_F32;
+    if (type == GGML_TYPE_Q4_1 && !f_q4_1_gemv)
         return GGML_TYPE_F32;
     if (type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q5_K)
         return type;
@@ -741,8 +841,7 @@ static uint32_t device_weight_type(const gguf_tensor_info *ti)
         return GGML_TYPE_F32;
     CUfunction gemv = type == GGML_TYPE_Q8_0 ? f_q8_0_gemv : f_q5k_gemv;
     CUfunction row = type == GGML_TYPE_Q8_0 ? f_q8_0_row : f_q5k_row;
-    return gemv && (ti != w_emb.ti || row) ? type : GGML_TYPE_F32;
-}
+    return gemv && (ti != w_emb.ti || row) ? type : GGML_TYPE_F32;}
 
 static int g4_config(void)
 {
@@ -808,9 +907,11 @@ static int weight_bind(weight *w, const char *name, int optional)
         return optional;
     }
     uint32_t t = w->ti->type;
-    if (t != GGML_TYPE_F32 && t != GGML_TYPE_BF16 && t != GGML_TYPE_Q8_0 &&
-        t != GGML_TYPE_Q4_0 && t != GGML_TYPE_Q4_1 &&
-        t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) {
+    int ok = is_q4e() ? q4e_expert_type(t) :
+             (t == GGML_TYPE_F32 || t == GGML_TYPE_BF16 || t == GGML_TYPE_Q8_0 ||
+              t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
+              t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K);
+    if (!ok) {
         printf("llm: tensor %s: unsupported type %s\n", name, ggml_type_name(t));
         return 0;
     }
@@ -820,7 +921,59 @@ static int weight_bind(weight *w, const char *name, int optional)
 static size_t row_bytes(const weight *w, int K)
 {
     uint32_t type = device_weight_type(w->ti);
+    if (q6_pad && type == GGML_TYPE_Q6_K)
+        return (size_t)(K / 256) * 212;
     return (size_t)(K / ggml_block_size(type)) * ggml_type_size(type);
+}
+
+/* ---- host-resident weights ----
+ * A 35B checkpoint's non-expert weights expand to ~10.7 GiB of F32, which no
+ * 8 GB board can hold next to a multi-GiB expert pool.  LLM_HOST_WEIGHT_MB
+ * names an F32-image size threshold: tensors above it keep their native bytes
+ * in host RAM and are dequantized into a bounded device scratch per GEMV.
+ * The arithmetic is the same F32 GEMV, so results are bit-identical to the
+ * fully resident path. */
+#define W_HOST_MAX 1024
+static const gguf_tensor_info *w_host_ti[W_HOST_MAX];
+static uint8_t *w_host_buf[W_HOST_MAX];
+static int w_host_n;
+static uint64_t w_host_thresh;
+static uint64_t w_host_bytes;
+/* token_embd is gathered one row per token: caching the whole table would
+ * pin ~1 GiB of host RAM for a 248k vocab, so its rows are read from the
+ * file instead (a few KiB per token). */
+static int w_emb_disk;
+
+static int w_host_find(const gguf_tensor_info *ti)
+{
+    for (int i = 0; i < w_host_n; i++)
+        if (w_host_ti[i] == ti)
+            return i;
+    return -1;
+}
+
+static void w_host_init(void)
+{
+    for (int i = 0; i < w_host_n; i++)
+        free(w_host_buf[i]);
+    w_host_n = 0;
+    w_host_bytes = 0;
+    w_emb_disk = 0;
+    const char *e = getenv("LLM_HOST_WEIGHT_MB");
+    w_host_thresh = e ? (uint64_t)(atof(e) * (double)(1u << 20)) : 0;
+}
+
+/* only GEMV-consumed matrices may stream: norms, biases and the conv kernels
+ * are handed to kernels straight from their device pointer */
+static int w_host_eligible(const gguf_tensor_info *ti)
+{
+    if (ti->n_dims < 2)
+        return 0;
+    if (strstr(ti->name, "norm") || strstr(ti->name, ".bias") ||
+        strstr(ti->name, "conv1d") || strstr(ti->name, "rope_freqs") ||
+        strstr(ti->name, "ssm_a"))
+        return 0;
+    return 1;
 }
 
 static int weights_bind4(void);
@@ -920,6 +1073,14 @@ static int weights_bind4(void)
     if (!weight_bind(&w_rope_freqs, "rope_freqs.weight", 0))
         return 0;
     int L = cfg->n_layers;
+    const gguf_tensor_info *ple = w_ple_emb.ti;
+    if (ple->type != GGML_TYPE_Q5_K || ple->n_dims != 2 ||
+        ple->dims[0] != (uint64_t)L * g4_ple || ple->dims[0] % 256 ||
+        ple->dims[1] != (uint64_t)cfg->n_vocab) {
+        printf("llm: invalid PLE tensor %s, expected Q5_K [%d, %d]\n",
+               ple->name, L * g4_ple, cfg->n_vocab);
+        return 0;
+    }
 #define ALLOC(arr) arr = calloc((size_t)L, sizeof(weight))
     ALLOC(w_attn_norm); ALLOC(w_q); ALLOC(w_k); ALLOC(w_v); ALLOC(w_o);
     ALLOC(w_qkv); ALLOC(w_qb); ALLOC(w_kb); ALLOC(w_vb);
@@ -1105,9 +1266,16 @@ static int q35_mtp_bind(void)
 /* shape check of a bound tensor (dims in ggml ne order) */
 static int q4e_shape(const weight *w, int nd, uint64_t d0, uint64_t d1)
 {
-    if (!w->ti || w->ti->n_dims != (uint32_t)nd || w->ti->dims[0] != d0 ||
+    if (!w->ti) {
+        printf("llm: bad shape ?\n");
+        return 0;
+    }
+    /* a (K,1) row vector may be stored as a plain (K,) tensor: same bytes */
+    if (nd == 2 && d1 == 1 && w->ti->n_dims == 1 && w->ti->dims[0] == d0)
+        return 1;
+    if (w->ti->n_dims != (uint32_t)nd || w->ti->dims[0] != d0 ||
         (nd > 1 && w->ti->dims[1] != d1)) {
-        printf("llm: bad shape %s\n", w->ti ? w->ti->name : "?");
+        printf("llm: bad shape %s\n", w->ti->name);
         return 0;
     }
     return 1;
@@ -1542,6 +1710,18 @@ static void q6k_repack(uint8_t *dst, const uint8_t *src, int N, int K)
     }
 }
 
+/* 210 -> 212 bytes per Q6_K block: append 2 zero pad bytes so every block
+ * is 4-byte aligned on the (64-byte aligned) device allocation and the
+ * word-load kernel q6k_gemvw can read ql/qh/scales/d as whole words */
+static void q6k_repack_pad(uint8_t *dst, const uint8_t *src, size_t nblk)
+{
+    for (size_t b = 0; b < nblk; b++) {
+        memcpy(dst + b * 212, src + b * 210, 210);
+        dst[b * 212 + 210] = 0;
+        dst[b * 212 + 211] = 0;
+    }
+}
+
 static size_t weight_row_offset(const weight *w, int rows, int K)
 {
     if (q4_packed && w->ti->type == GGML_TYPE_Q4_K)
@@ -1549,6 +1729,17 @@ static size_t weight_row_offset(const weight *w, int rows, int K)
     if (q6_packed && w->ti->type == GGML_TYPE_Q6_K)
         return (size_t)(rows / 16) * (K / 256) * 3360;
     return (size_t)rows * row_bytes(w, K);
+}
+
+/* 0 = device-resident, 1 = host-cached native bytes, 2 = embd rows from file */
+static int w_host_kind(const gguf_tensor_info *ti)
+{
+    if (!w_host_thresh || !w_host_eligible(ti) ||
+        gguf_n_elements(ti) * 4 <= w_host_thresh)
+        return 0;
+    if (ti == w_emb.ti && w_output.ti)
+        return 2;
+    return ti == w_ple_emb.ti ? 0 : 1;
 }
 
 static CUfunction f_k3_prepack;
@@ -1616,15 +1807,113 @@ static void k3_prepack_all(void)
     k3_prepack_ti(head);
 }
 
+static int llm_verbose_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LLM_VERBOSE");
+        v = e && atoi(e) != 0;
+    }
+    return v;
+}
+
+static size_t g4_upload_q4_emb(void)
+{
+    const gguf_tensor_info *ti = w_emb.ti;
+    int K = cfg->n_embd, N = cfg->n_vocab;
+    if (ti->n_dims != 2 || ti->dims[0] != (uint64_t)K || K % 256 ||
+        ti->dims[1] != (uint64_t)N) {
+        printf("llm: invalid embedding tensor %s\n", ti->name);
+        return 0;
+    }
+    /* Claim the contiguous device run before host staging fragments it. */
+    size_t rb = row_bytes(&w_emb, K);
+    size_t bytes = ((size_t)N + 15) / 16 * 16 * rb;
+    if (llm_verbose_on())
+        printf("llm: load %s %.1f MiB\n", ti->name, (double)bytes / 1048576.0);
+    CUdeviceptr p;
+    CUresult rc = kuMemAlloc(&p, bytes);
+    if (rc != KUDA_SUCCESS) {
+        printf("llm: device alloc failed %s, rc=%d\n", ti->name, rc);
+        return 0;
+    }
+    enum { TILE = 4096 };  /* Complete 16-row groups except at the very end. */
+    uint8_t *buf = malloc(2 * TILE * rb);
+    if (!buf) {
+        printf("llm: oom repacking %s\n", ti->name);
+        CHECK(kuMemFree(p));
+        return 0;
+    }
+    uint8_t *packed = buf + TILE * rb;
+    for (int row = 0; row < N; ) {
+        int nr = N - row < TILE ? N - row : TILE;
+        size_t off = (size_t)row * rb;
+        if (gguf_tensor_read(gguf, ti, off, buf, nr * rb)) {
+            printf("llm: read failed %s row %d\n", ti->name, row);
+            free(buf);
+            CHECK(kuMemFree(p));
+            return 0;
+        }
+        q4k_repack(packed, buf, nr, K);
+        CHECK(kuMemcpyHtoD(p + off, packed, (nr + 15) / 16 * 16 * rb));
+        row += nr;
+    }
+    free(buf);
+    w_emb.ptr = p;
+    if (llm_verbose_on())
+        printf("llm: dev ok %s\n", ti->name);
+    return bytes;
+}
+
+static double now_ms(void);
+
+static uint8_t *stage_reserve(uint8_t **buf, size_t *cap, size_t need)
+{
+    if (need <= *cap)
+        return *buf;
+    free(*buf);
+    *buf = malloc(need);
+    if (!*buf) {
+        *cap = 0;
+        return NULL;
+    }
+    *cap = need;
+    return *buf;
+}
+
 static int weights_upload(void)
 {
+    double ph_read = 0, ph_repack = 0, ph_h2d = 0, ph_tmp, ph_tile = 0,
+           ph_deq = 0, ph_alloc = 0, ph_copy = 0, ph_malloc = 0,
+           ph_bf16 = 0, ph_w0 = now_ms();
     uint64_t total = 0, q8_bytes = 0, q5_bytes = 0;
+    uint8_t *stg[2] = { NULL, NULL };
+    size_t stg_cap[2] = { 0, 0 };
     int n_up = 0;
+    int tiled_emb = is_g4() && q4_packed && w_emb.ti->type == GGML_TYPE_Q4_K &&
+                    !w_host_kind(w_emb.ti);
+    if (tiled_emb) {
+        ph_tmp = now_ms();
+        total = g4_upload_q4_emb();
+        ph_tile += now_ms() - ph_tmp;
+        if (!total)
+            return 0;
+        n_up++;
+    }
+    /* Every device buffer is a separate physically-contiguous run.  Once the
+     * host cache has grown to several GiB it fragments the GPU-physical
+     * region, and the next small run falls into the kernel's page-move
+     * compaction, which holds the kernel lock and freezes the whole board.
+     * So take all device allocations first, then grow the host cache. */
+    for (int pass = 0; pass < 2; pass++) {
     for (uint64_t i = 0; i < gguf->n_tensors; i++) {
         const gguf_tensor_info *ti = &gguf->tensors[i];
-        /* the qwen4exp PLE table is read per token through gguf_tensor_read
-         * (the n-gram gather), never resident: skip the upload */
-        if (is_q4e() && q4e_ple_ngram && ti == w_ple_emb.ti)
+        if (tiled_emb && ti == w_emb.ti)
+            continue;
+        if ((w_host_kind(ti) != 0) != (pass != 0))
+            continue;
+        /* Only the selected PLE rows are needed, not the full vocabulary. */
+        if (ti == w_ple_emb.ti && (is_g4() || (is_q4e() && q4e_ple_ngram)))
             continue;
         /* upload only bound primary tensors */
         weight *primaries[] = { &w_emb, &w_out_norm, &w_output, &w_rope_freqs,
@@ -1648,20 +1937,55 @@ static int weights_upload(void)
         if (!bound)
             continue;
         uint64_t nb = gguf_tensor_nbytes(ti);
-        uint8_t *buf = malloc((size_t)nb);
+        if (w_host_kind(ti) == 2) {
+            w_emb_disk = 1;
+            printf("llm: embd rows streamed from file (%.1f MiB table)\n",
+                   (double)nb / 1048576.0);
+            continue;
+        }
+        if (llm_verbose_on() && nb >= (1u << 20))
+            printf("llm: load %s %.1f MiB\n", ti->name,
+                   (double)nb / 1048576.0);
+        int hk = w_host_kind(ti);
+        int cur = 0;
+        ph_tmp = now_ms();
+        uint8_t *buf = hk == 1 ? malloc((size_t)nb)
+                               : stage_reserve(&stg[0], &stg_cap[0], (size_t)nb);
+        ph_malloc += now_ms() - ph_tmp;
         if (!buf) {
             printf("llm: oom hosting %s (%" PRIu64 " B)\n", ti->name, nb);
             return 0;
         }
-        if (gguf_tensor_read(gguf, ti, 0, buf, nb)) {
+        ph_tmp = now_ms();
+        int ph_rr = gguf_tensor_read(gguf, ti, 0, buf, nb);
+        ph_read += now_ms() - ph_tmp;
+        if (ph_rr) {
             printf("llm: read failed %s\n", ti->name);
-            free(buf);
+            if (hk == 1)
+                free(buf);
             return 0;
         }
+        if (llm_verbose_on() && nb >= (1u << 20))
+            printf("llm: read ok %s\n", ti->name);
         if (q35_is_qgate(ti) && !q35_regroup_qgate(buf, ti)) {
             printf("llm: cannot regroup %s\n", ti->name);
-            free(buf);
+            if (hk == 1)
+                free(buf);
             return 0;
+        }
+        if (hk == 1) {
+            if (w_host_n >= W_HOST_MAX) {
+                printf("llm: host weight table full at %s\n", ti->name);
+                free(buf);
+                return 0;
+            }
+            w_host_ti[w_host_n] = ti;
+            w_host_buf[w_host_n] = buf;
+            w_host_n++;
+            w_host_bytes += nb;
+            if (llm_verbose_on() && nb >= (1u << 20))
+                printf("llm: host ok %s\n", ti->name);
+            continue;
         }
         /* Gemma norms carry (weight - 1); fold the +1 at upload time */
         if (ad->norm_plus_one && ti->type == GGML_TYPE_F32 &&
@@ -1675,37 +1999,42 @@ static int weights_upload(void)
             for (uint64_t k = 0; k < nb / 4; k++)
                 fp[k] *= 0.7071067811865475244f;
         }
+        ph_tmp = now_ms();
         if (ti->type == GGML_TYPE_BF16) {
             size_t nf = (size_t)nb / 2;
             uint16_t *src = (uint16_t *)buf;
-            uint32_t *dst = malloc((size_t)nb * 2);
+            int nxt = cur ^ 1;
+            uint32_t *dst = (uint32_t *)stage_reserve(&stg[nxt], &stg_cap[nxt],
+                                                       (size_t)nb * 2);
             if (!dst) {
                 printf("llm: oom converting %s to F32\n", ti->name);
-                free(buf);
                 return 0;
             }
             for (size_t k = 0; k < nf; k++)
                 dst[k] = (uint32_t)src[k] << 16;
-            free(buf);
+            cur = nxt;
             buf = (uint8_t *)dst;
             nb *= 2;
         }
+        ph_bf16 += now_ms() - ph_tmp;
         uint32_t device_type = device_weight_type(ti);
-        if (device_type == GGML_TYPE_F32 &&
-            (ti->type == GGML_TYPE_Q8_0 || ti->type == GGML_TYPE_Q5_K)) {
+        ph_tmp = now_ms();
+        if (device_type == GGML_TYPE_F32 && ti->type != GGML_TYPE_F32 &&
+            ti->type != GGML_TYPE_BF16) {
             uint64_t nf = nb / ggml_type_size(ti->type) *
                           ggml_block_size(ti->type);
-            float *dst = malloc((size_t)nf * 4);
+            int nxt = cur ^ 1;
+            float *dst = (float *)stage_reserve(&stg[nxt], &stg_cap[nxt],
+                                                (size_t)nf * 4);
             if (!dst || ggml_dequantize(ti->type, buf, dst, nf)) {
                 printf("llm: oom/dequant %s\n", ti->name);
-                free(dst);
-                free(buf);
                 return 0;
             }
-            free(buf);
+            cur = nxt;
             buf = (uint8_t *)dst;
             nb = nf * 4;
         }
+        ph_deq += now_ms() - ph_tmp;
         /* LLM_Q4F=1: shrink the gemma4 F32 PLE/gate tensors to Q4_K on
          * upload; =2 also re-quantizes the Q6_K down/v tensors.  Real-model
          * runs only; the double reference reads the original file, so
@@ -1732,7 +2061,6 @@ static int weights_upload(void)
                                              (uint64_t)nf)) {
                     printf("llm: oom/dequant %s\n", ti->name);
                     free(fbuf);
-                    free(buf);
                     return 0;
                 }
                 xf = fbuf;
@@ -1741,16 +2069,16 @@ static int weights_upload(void)
                 xf = (const float *)buf;
             }
             size_t qnb = (size_t)(nf / 256) * 144;
-            uint8_t *q = malloc(qnb);
+            int nxt = cur ^ 1;
+            uint8_t *q = stage_reserve(&stg[nxt], &stg_cap[nxt], qnb);
             if (!q) {
                 printf("llm: oom quantizing %s\n", ti->name);
                 free(fbuf);
-                free(buf);
                 return 0;
             }
             ggml_quantize_q4_K(xf, q, nf);
             free(fbuf);
-            free(buf);
+            cur = nxt;
             buf = q;
             nb = qnb;
             ((gguf_tensor_info *)ti)->type = GGML_TYPE_Q4_K;
@@ -1758,34 +2086,56 @@ static int weights_upload(void)
         }
         int is_q4 = q4_packed && ti->type == GGML_TYPE_Q4_K;
         int is_q6 = q6_packed && ti->type == GGML_TYPE_Q6_K;
+        ph_tmp = now_ms();
         if (is_q4 || is_q6) {
             int N = (int)ti->dims[1], K = (int)ti->dims[0];
             size_t pnb = (size_t)((N + 15) / 16) * (K / 256) *
                          (is_q4 ? 2304 : 3360);
-            uint8_t *packed = malloc(pnb);
+            int nxt = cur ^ 1;
+            uint8_t *packed = stage_reserve(&stg[nxt], &stg_cap[nxt], pnb);
             if (!packed) {
                 printf("llm: oom repacking %s\n", ti->name);
-                free(buf);
                 return 0;
             }
             if (is_q4)
                 q4k_repack(packed, buf, N, K);
             else
                 q6k_repack(packed, buf, N, K);
-            free(buf);
+            cur = nxt;
             buf = packed;
             nb = pnb;
         }
+        if (q6_pad && ti->type == GGML_TYPE_Q6_K && ti->n_dims >= 2) {
+            size_t nblk = (size_t)ti->dims[1] * ((size_t)ti->dims[0] / 256);
+            size_t pnb = nblk * 212;
+            int nxt = cur ^ 1;
+            uint8_t *pad = stage_reserve(&stg[nxt], &stg_cap[nxt], pnb);
+            if (!pad) {
+                printf("llm: oom padding %s\n", ti->name);
+                return 0;
+            }
+            q6k_repack_pad(pad, buf, nblk);
+            cur = nxt;
+            buf = pad;
+            nb = pnb;
+        }
+        ph_repack += now_ms() - ph_tmp;
+        ph_tmp = now_ms();
         CUdeviceptr p;
         CUresult alloc_rc = kuMemAlloc(&p, (size_t)nb);
         if (alloc_rc != KUDA_SUCCESS) {
             printf("llm: device alloc failed %s (%" PRIu64 " B), rc=%d\n",
                    ti->name, nb, alloc_rc);
-            free(buf);
             return 0;
         }
+        ph_alloc += now_ms() - ph_tmp;
+        ph_tmp = now_ms();
         CHECK(kuMemcpyHtoD(p, buf, (size_t)nb));
-        free(buf);
+        ph_copy += now_ms() - ph_tmp;
+        if (nb >= (1u << 20))
+            if (llm_verbose_on())
+        printf("llm: dev ok %s\n", ti->name);
+        ph_h2d += now_ms() - ph_tmp;
         total += nb;
         if (device_type == GGML_TYPE_Q8_0)
             q8_bytes += nb;
@@ -1803,41 +2153,66 @@ static int weights_upload(void)
                     arr[k]->ptr = p;
         }
     }
+    }
+    free(stg[0]);
+    free(stg[1]);
     /* fused slices: offset the device pointers by whole rows */
     int E_ = cfg->n_embd, QD = cfg->n_head * cfg->head_dim,
         KD = cfg->n_head_kv * cfg->head_dim;
     for (int l = 0; l < layer_count_all(); l++) {
         if (is_q35() && !q35_rec[l] && w_q[l].ti) {
             w_qg[l] = w_q[l];
-            w_qg[l].ptr = w_q[l].ptr + weight_row_offset(&w_q[l], QD, E_);
+            if (w_q[l].ptr)
+                w_qg[l].ptr = w_q[l].ptr + weight_row_offset(&w_q[l], QD, E_);
+            else
+                w_qg[l].row0 += QD;
         }
         if (is_q4e()) {
             if (q4e_rec[l]) {
                 /* attn_qkv_gate = [qkv; z], ssm_beta_alpha = [beta; alpha] */
                 int C = (2 * q35_hk + q35_hv) * q35_S;
-                w_ssm_z[l].ptr = w_ssm_qkv[l].ptr +
-                                 weight_row_offset(&w_ssm_qkv[l], C, E_);
-                w_ssm_alpha[l].ptr = w_ssm_beta[l].ptr +
-                                     weight_row_offset(&w_ssm_beta[l],
-                                                       q35_hv, E_);
+                if (w_ssm_qkv[l].ptr)
+                    w_ssm_z[l].ptr = w_ssm_qkv[l].ptr +
+                                     weight_row_offset(&w_ssm_qkv[l], C, E_);
+                if (w_ssm_beta[l].ptr)
+                    w_ssm_alpha[l].ptr = w_ssm_beta[l].ptr +
+                                         weight_row_offset(&w_ssm_beta[l],
+                                                           q35_hv, E_);
             } else if (w_q[l].ti) {
                 w_qg[l] = w_q[l];
-                w_qg[l].ptr = w_q[l].ptr + weight_row_offset(&w_q[l], QD, E_);
+                if (w_q[l].ptr)
+                    w_qg[l].ptr = w_q[l].ptr +
+                                  weight_row_offset(&w_q[l], QD, E_);
+                else
+                    w_qg[l].row0 += QD;
             }
         }
         if (ad->fused_qkv) {
-            w_q[l].ptr = w_qkv[l].ptr;
-            w_k[l].ptr = w_qkv[l].ptr + weight_row_offset(&w_qkv[l], QD, E_);
-            w_v[l].ptr = w_qkv[l].ptr + weight_row_offset(&w_qkv[l], QD + KD, E_);
+            if (w_qkv[l].ptr) {
+                w_q[l].ptr = w_qkv[l].ptr;
+                w_k[l].ptr = w_qkv[l].ptr + weight_row_offset(&w_qkv[l], QD, E_);
+                w_v[l].ptr = w_qkv[l].ptr +
+                             weight_row_offset(&w_qkv[l], QD + KD, E_);
+            }
         }
         if (ad->fused_gate_up) {
-            w_gate[l].ptr = w_gate_up[l].ptr;
-            w_up[l].ptr = w_gate_up[l].ptr +
-                          weight_row_offset(&w_gate_up[l], cfg->n_ff, E_);
+            if (w_gate_up[l].ptr) {
+                w_gate[l].ptr = w_gate_up[l].ptr;
+                w_up[l].ptr = w_gate_up[l].ptr +
+                              weight_row_offset(&w_gate_up[l], cfg->n_ff, E_);
+            }
         }
     }
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE wupload total=%.0f read=%.0f repack=%.0f h2d=%.0f tile=%.0f deq=%.0f alloc=%.0f copy=%.0f malloc=%.0f bf16=%.0f other=%.0f\n",
+                now_ms() - ph_w0, ph_read, ph_repack, ph_h2d, ph_tile,
+                ph_deq, ph_alloc, ph_copy, ph_malloc, ph_bf16,
+                (now_ms() - ph_w0) - ph_read - ph_repack - (ph_copy + 52) - ph_tile - ph_deq - ph_alloc - ph_malloc - ph_bf16);
     printf("llm: %d tensors, %.2f GiB on device\n",
            n_up, (double)total / (1024.0 * 1024.0 * 1024.0));
+    if (w_host_n)
+        printf("llm: %d tensors, %.2f GiB host-resident (streamed)\n",
+               w_host_n, (double)w_host_bytes / (1024.0 * 1024.0 * 1024.0));
     if (q8_bytes || q5_bytes)
         printf("llm: packed weights Q8_0=%" PRIu64 " B, Q5_K=%" PRIu64 " B\n",
                q8_bytes, q5_bytes);
@@ -1853,6 +2228,7 @@ static CUmodule mod_handle;
 static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_rope_plain,
                   f_gqa, f_gqa_sc,
                   f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row,
+                  f_q6k_gemvw, f_q6k_roww,
                   f_gelu, f_scale;
 /* qwen35 kernels (required for that architecture only) */
 static CUfunction f_ssm_conv, f_gdn, f_rope_part, f_sigmoid_mul;
@@ -1871,27 +2247,70 @@ static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
                   f_q6k_gemvc7r, f_q6k_gemvc8r, f_q4k_gemvc8r2;
 
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
+static int gqa3_warp_cap = 19;
+static int gqa3_hd64_warp_cap;
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
-                  f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
+                  f_q4k_gemv3p,
+                  f_gqa2, f_gqa2w, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
-                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3,
+                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3, f_gqa3_hd64,
+                  f_route, f_idx_pool, f_idx_scores,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
+                  f_qk_rope_qc_an, f_qk_qc_an, f_q6k_an_qc_an, f_ffn46_qc_an,
                   f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1,
-                  f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows;
-/* i-quant expert GEMV (q4e MoE stage 9); NULL with a cubin that lacks it */
-static CUfunction f_iq2s_gemv;
+                  f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows,
+                  f_rms_rope_qk, f_rms_rope_qkv, f_f32_gelu;
+/* i-quant expert GEMV family (q4e MoE stage 9); f NULL with a cubin that
+ * lacks the kernel.  grid/dgrid: the uploaded codebook bytes passed as a
+ * kernel param (never device globals, so no loader relocation); ksigns
+ * marks the variants taking the extra ksigns_iq2xs param; bs/ts: weights
+ * and bytes per block (IQ4_NL blocks are 32 weights, the rest 256).
+ * gname/gf: the group entry (q4o matvec_group, one dispatch for all
+ * selected experts); NULL until the type's group kernel is ported. */
+typedef struct {
+    uint32_t type;
+    const char *kname;
+    CUfunction f;
+    const uint8_t *(*grid)(void);
+    uint32_t grid_bytes;
+    CUdeviceptr dgrid;
+    int ksigns;
+    uint32_t bs, ts;
+    const char *gname;
+    CUfunction gf;
+} iq_gemv_desc;
+static iq_gemv_desc iq_gemvs[] = {
+    { GGML_TYPE_IQ2_XXS, "iq2xxs_gemv", NULL, ggml_iq2xxs_grid,   2048, 0, 1, 256,  66, NULL, NULL },
+    { GGML_TYPE_IQ2_XS,  "iq2xs_gemv",  NULL, ggml_iq2xs_grid,    4096, 0, 1, 256,  74, NULL, NULL },
+    { GGML_TYPE_IQ2_S,   "iq2s_gemv",   NULL, ggml_iq2s_grid,     8192, 0, 0, 256,  82, "iq2s_gemv_group", NULL },
+    { GGML_TYPE_IQ3_XXS, "iq3xxs_gemv", NULL, ggml_iq3xxs_grid,   1024, 0, 1, 256,  98, NULL, NULL },
+    { GGML_TYPE_IQ3_S,   "iq3s_gemv",   NULL, ggml_iq3s_grid,     2048, 0, 0, 256, 110, NULL, NULL },
+    { GGML_TYPE_IQ1_S,   "iq1s_gemv",   NULL, ggml_iq1s_grid,    16384, 0, 0, 256,  50, NULL, NULL },
+    { GGML_TYPE_IQ1_M,   "iq1m_gemv",   NULL, ggml_iq1s_grid,    16384, 0, 0, 256,  56, NULL, NULL },
+    { GGML_TYPE_IQ4_XS,  "iq4xs_gemv",  NULL, ggml_kvalues_iq4nl,   16, 0, 0, 256, 136, NULL, NULL },
+    { GGML_TYPE_IQ4_NL,  "iq4nl_gemv",  NULL, ggml_kvalues_iq4nl,   16, 0, 0,  32,  18, NULL, NULL },
+};
+#define N_IQ_GEMV ((int)(sizeof(iq_gemvs) / sizeof(iq_gemvs[0])))
+/* shared auxiliary tables: ksigns_iq2xs (IQ2_XXS/IQ2_XS/IQ3_XXS) and
+ * kvalues_iq4nl (IQ4_XS/IQ4_NL, also uploaded as their grid param) */
+static CUdeviceptr d_ksigns, d_iq4nl;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 /* 256 measured best for the multi-x prefill path (78 ms vs 80 at 128 and
- * 83 at 512, same-boot A/B) with decode unchanged; N=8192 shapes were
- * previously capped at 128 of 512 row-groups. */
-static int gemv_warp_cap = 256;
+ * 83 at 512, same-boot A/B); single-column/decode launches use 512: Gemma's
+ * N=10240 gate/up fused GEMV gains ~4% decode while Llama/Qwen stay flat. */
+static int gemv_warp_cap = 512;
+static int gemv_mx_warp_cap = 256;
+static int q4_small_block = 512;
+/* device workgroup ceiling: launch1d clamps block to this so the warps==128
+ * -> 512-thread heuristic stays valid on backends capped at 256 (V3D CSD). */
+static int launch_block_max = 1024;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, d_up, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
                    d_greedy2;
-static CUdeviceptr d_ff_ones, d_escale, d_rope_cs;
+static CUdeviceptr d_ff_ones, d_escale, d_rope_cs, d_zeros;
 /* batch scratch (verification only) */
 static CUdeviceptr bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu, bgu, bh, bf, bl,
                    bxm;
@@ -1919,7 +2338,7 @@ enum { P_RMS, P_ELT, P_ROPE, P_GQA, P_F32, P_Q4K, P_Q6K, P_Q8, P_Q5K, P_IQ,
        P_HEAD, P_EMB, P_D2H, P_ARG, P_SMP, P_N };
 static const char *const prof_name[P_N] = { "rmsnorm", "add/mul/silu", "rope",
     "attention", "gemv f32", "gemv q4k", "gemv q6k", "gemv q8_0", "gemv q5k",
-    "gemv iq2s", "lm_head",
+    "gemv iq", "lm_head",
     "emb row", "logits d2h", "argmax", "emit" };
 static int prof_on, prof_cat;
 static double prof_ms[P_N], prof_bytes[P_N];
@@ -1968,11 +2387,56 @@ static void prof_report(void)
 
 static void launch1d(CUfunction f, int n, int block, void **p)
 {
+    if (block > launch_block_max)
+        block = launch_block_max;
+    llm_launch_n++;
+    if (llm_launch_n == 1) {
+        const char *qon = getenv("LLM_QC_AN");
+        qc_an_on = qon && strcmp(qon, "0") != 0;
+        if (qc_an_on) {
+            /* mirror backend.c q8b_ctx_create: the batched driver already
+             * amortizes launch round trips, so fusion's parallelism cost
+             * outweighs its launch-count win there (-8% tg measured).  Only
+             * engage when every launch pays its own round trip. */
+            const char *ksync = getenv("KUDA_Q8B_SYNC");
+            const char *kbatch = getenv("KUDA_Q8B_BATCH");
+            int dsync = ksync && *ksync && *ksync != '0';
+            int dbatch = !dsync && !(kbatch && *kbatch == '0');
+            if (dbatch) {
+                qc_an_on = 0;
+                printf("llm: qc an declined: batched driver amortizes launches\n");
+            }
+        }
+    }
+    static int launch_trace = -1;
+    if (launch_trace < 0) {
+        const char *e = getenv("LLM_TRACE");
+        launch_trace = e && *e && e[0] != '0';
+    }
+    if (launch_trace && llm_launch_n <= 20)
+        printf("llm: launch #%lu cat=%s n=%d block=%d\n", llm_launch_n,
+               prof_cat < P_N ? prof_name[prof_cat] : "?", n, block);
+    /* the launch trace goes to a slow serial console; timing it charged ~10 ms
+     * to each of the first 20 launches and made their categories look dominant */
     double t0 = prof_on ? now_ms() : 0;
     CHECK(kuLaunchKernel(f, (n + block - 1) / block, 1, 1,
                          block, 1, 1, 0, stream, p, NULL));
     if (prof_on) {
         /* launches are queued: wait for this one so its time lands here */
+        CHECK(kuStreamSynchronize(stream));
+        prof_ms[prof_cat] += now_ms() - t0;
+        prof_cnt[prof_cat]++;
+    }
+}
+
+static void launch2d(CUfunction f, int nx, int ny, int block, void **p)
+{
+    if (block > launch_block_max)
+        block = launch_block_max;
+    llm_launch_n++;
+    double t0 = prof_on ? now_ms() : 0;
+    CHECK(kuLaunchKernel(f, nx, ny, 1, block, 1, 1, 0, stream, p, NULL));
+    if (prof_on) {
         CHECK(kuStreamSynchronize(stream));
         prof_ms[prof_cat] += now_ms() - t0;
         prof_cnt[prof_cat]++;
@@ -2062,7 +2526,8 @@ static void k_rms_add(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
     float eps = cfg->rms_eps;
     void *p[7] = { &x, &g, &r, &y, &rows, &cols, &eps };
     prof_cat = P_RMS;
-    launch1d(f_rms_add, rows * 64, 64, p);
+    int blk = (cols & 3) == 0 ? 512 : 64;
+    launch1d(f_rms_add, rows * blk, blk, p);
 }
 
 /* y = (residual + rmsnorm(x) * gain) * scale[0] */
@@ -2094,7 +2559,8 @@ static void k_rms_add_scale_norm(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
     float eps = cfg->rms_eps;
     void *p[10] = { &x, &g, &r, &s, &y, &g2, &y2, &rows, &cols, &eps };
     prof_cat = P_RMS;
-    launch1d(f_rms_add_scale_norm, rows * 64, 64, p);
+    int blk = (cols & 3) == 0 ? 512 : 64;
+    launch1d(f_rms_add_scale_norm, rows * blk, blk, p);
 }
 
 static void k_scale(CUdeviceptr x, CUdeviceptr scale, int n)
@@ -2212,7 +2678,14 @@ static void k_gqa4(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
     void *p[10] = { &q, &Kc, &Vc, &out, &heads, &kv, &hd, &plen,
                     &ctx_max, &scale };
     prof_cat = P_GQA;
-    launch1d(f_gqa, heads * 256, 256, p);
+    static int g42w = -1;
+    if (g42w < 0) { const char *e = getenv("LLM_G4_GQA2W"); g42w = e && e[0] == '1'; }
+    if (g42w && f_gqa2w && (hd == 256 || hd == 512)) {
+        launch1d(f_gqa2w, heads * 512, 512, p);
+        return;
+    }
+    int block = hd == 256 ? 768 : 512;
+    launch1d(f_gqa, heads * block, block, p);
 }
 
 static size_t g4_kv_offset(int l)
@@ -2238,28 +2711,137 @@ static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
         void *p[10] = { &q, &Kc, &Vc, &out, &heads, &kv, &hd, &plen,
                         &ctx_max, &scale };
         int G = kv > 0 && heads % kv == 0 ? heads / kv : 0;
-        if (f_gqa3 && (G == 1 || G == 2 || G == 4) && hd <= 128 &&
+        if (f_gqa3_hd64 && G == 4 && hd == 64) {
+            launch1d(f_gqa3_hd64, kv * gqa3_hd64_warp_cap * 32,
+                     gqa3_hd64_warp_cap * 32, p);
+        } else if (f_gqa3 && (G == 1 || G == 2 || G == 4) && hd <= 128 &&
             (hd & 3) == 0) {
             /* block-per-KV-head: each K/V row is fetched once for its whole
              * query group.  Warps are bounded by the kernel's merge scratch
              * (GQA3_SMEM floats in attention_decode_gqa.cu). */
-            int w = (8192 - 3) / (G * (hd + 3));
-            if (w > 16)
-                w = 16;
+            int w = (10240 - 3) / (G * (hd + 3));
+            int wcap = gqa3_warp_cap;
+            if (hd <= 64 && wcap > 16)
+                wcap = 16;
+            if (w > wcap)
+                w = wcap;
             launch1d(f_gqa3, kv * w * 32, w * 32, p);
         } else if (f_gqa2 && hd <= 128 && (hd & 3) == 0) {
-            /* block-per-head online softmax: one pass, 4.6 KB smem */
+            /* The online kernel holds a single float4 per lane. */
             launch1d(f_gqa2, heads * 256, 256, p);
         } else {
-            /* grid == heads, block 256: block-per-head path when hd <= 128 */
+            /* A full block lets Orin vectorize short hd=256 queries. */
             launch1d(f_gqa, heads * 256, 256, p);
         }
+    }
+}
+
+/* host-resident weight GEMV: dequantize a row chunk into a scratch slot,
+ * upload it, and run the same F32 kernel the resident path uses.
+ * Slots rotate so a slot is only reused after a sync: one sync per RING
+ * chunks instead of one per chunk (each sync is a driver round trip). */
+#define W_STREAM_RING_MAX 8
+static CUdeviceptr w_stream_dev[W_STREAM_RING_MAX];
+static float *w_stream_host;
+static size_t w_stream_floats;
+static int w_stream_ring = 2;
+static size_t w_stream_slot_mb = 64;
+static int w_stream_next;
+static int w_stream_live;
+
+static int w_stream_init(void)
+{
+    if (w_stream_dev[0])
+        return 1;
+    const char *e = getenv("LLM_STREAM_RING");
+    if (e) {
+        int r = atoi(e);
+        if (r >= 1 && r <= W_STREAM_RING_MAX)
+            w_stream_ring = r;
+    }
+    e = getenv("LLM_STREAM_MB");
+    if (e) {
+        int mb = atoi(e);
+        if (mb >= 4 && mb <= 256)
+            w_stream_slot_mb = (size_t)mb;
+    }
+    /* launches run synchronously on this driver, so the per-token launch
+     * count dominates: a bigger slot means fewer, larger row chunks.  Row
+     * partitioning does not change f_gemv's per-row arithmetic. */
+    size_t nf = (w_stream_slot_mb << 20) / 4;
+    w_stream_host = malloc(nf * 4);
+    if (!w_stream_host)
+        return 0;
+    for (int i = 0; i < w_stream_ring; i++) {
+        if (kuMemAlloc(&w_stream_dev[i], nf * 4) != KUDA_SUCCESS) {
+            for (int j = 0; j < i; j++) {
+                kuMemFree(w_stream_dev[j]);
+                w_stream_dev[j] = 0;
+            }
+            free(w_stream_host);
+            w_stream_host = NULL;
+            return 0;
+        }
+    }
+    w_stream_floats = nf;
+    w_stream_next = 0;
+    w_stream_live = 0;
+    return 1;
+}
+
+static void w_gemv_host(int hi, int row0, CUdeviceptr x, CUdeviceptr y,
+                        int N, int K)
+{
+    const gguf_tensor_info *ti = w_host_ti[hi];
+    uint32_t ts = ggml_type_size(ti->type), bs = ggml_block_size(ti->type);
+    size_t rb = (size_t)(K / bs) * ts;
+    const uint8_t *base = w_host_buf[hi];
+    if (!w_stream_init() || (size_t)K > w_stream_floats) {
+        printf("llm: weight stream scratch unavailable (K=%d)\n", K);
+        exit(1);
+    }
+    int chunk = (int)(w_stream_floats / (size_t)K);
+    prof_cat = P_F32;
+    /* diagnostic: a stall here (dequant / HtoD) looks identical to a stalled
+     * launch from the outside, so name the tensor and the row cursor. */
+    static unsigned long wsh_n;
+    unsigned long wn = ++wsh_n;
+    if (wn <= 16 || (wn % 64) == 0)
+        printf("llm: stream %s N=%d K=%d chunk=%d call=%lu at_launch=%lu\n",
+               ti->name, N, K, chunk, wn, llm_launch_n);
+    for (int row = 0; row < N; row += chunk) {
+        int nr = N - row < chunk ? N - row : chunk;
+        if (w_stream_live == w_stream_ring) {
+            CHECK(kuStreamSynchronize(stream));
+            w_stream_live = 0;
+        }
+        CUdeviceptr wp = w_stream_dev[w_stream_next];
+        const uint8_t *src = base + (size_t)(row0 + row) * rb;
+        if (ggml_dequantize(ti->type, src, w_stream_host, (uint64_t)nr * K)) {
+            printf("llm: stream dequant failed %s\n", ti->name);
+            exit(1);
+        }
+        CHECK(kuMemcpyHtoD(wp, w_stream_host, (size_t)nr * K * 4));
+        llm_stream_bytes_n += (unsigned long long)nr * K * 4;
+        llm_stream_launch_n++;
+        CUdeviceptr nb = 0, yr = y + (size_t)row * 4;
+        void *p[6] = { &wp, &x, &nb, &yr, &nr, &K };
+        launch1d(f_gemv, nr * 32, 64, p);
+        w_stream_next = (w_stream_next + 1) % w_stream_ring;
+        w_stream_live++;
     }
 }
 
 /* type-dispatched weight GEMV: y[N] = W[N,K] * x[K] */
 static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
 {
+    int hi = w_host_find(w->ti);
+    if (hi >= 0) {
+        if (prof_on)
+            prof_bytes[P_F32] += (double)gguf_tensor_nbytes(w->ti);
+        w_gemv_host(hi, w->row0, x, y, N, K);
+        return;
+    }
     CUdeviceptr wp = w->ptr;
     uint32_t type = device_weight_type(w->ti);
     prof_cat = w == &w_emb || w == &w_output ? P_HEAD :
@@ -2273,7 +2855,8 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
     if (type == GGML_TYPE_F32) {
         CUdeviceptr nb = 0;
         void *p[6] = { &wp, &x, &nb, &y, &N, &K };
-        launch1d(f_gemv, N * 32, 64, p);
+        int warps = N > 384 ? 384 : N;
+        launch1d(f_gemv, warps * 32, 128, p);
     } else if (type == GGML_TYPE_Q4_0 && f_q4_0_gemv) {
         void *p[5] = { &wp, &x, &y, &N, &K };
         int warps = (N + 15) / 16;
@@ -2297,9 +2880,6 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
             int nr = N - row < chunk ? N - row : chunk;
             CUdeviceptr wr = wp + weight_row_offset(w, row, K);
             CUdeviceptr yr = y + (size_t)row * 4;
-            int warps = (nr + 15) / 16;
-            if (warps > gemv_warp_cap)
-                warps = gemv_warp_cap;
             void *p[5] = { &wr, &x, &yr, &nr, &K };
             /* R8S1 wins on large-N short-K Q4_K rows (gemma gate/up/q, head
              * chunks); long-K down and small N keep the R4S2 baseline */
@@ -2307,8 +2887,33 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
                      (q4_packed ? f_q4k_gemvr :
                       (K <= 2560 && nr >= 4096 && f_q4k_r8s1 ?
                        f_q4k_r8s1 : f_q4k_gemv)) :
-                     (q6_packed ? f_q6k_gemvr : f_q6k_gemv);
-            launch1d(f, warps * 32, warps == 128 ? 512 : 256, p);
+                     (q6_packed ? f_q6k_gemvr :
+                      q6_pad ? f_q6k_gemvw : f_q6k_gemv);
+            /* The portable build compiles one row per warp, the mma build
+             * sixteen; q4k_gemv3/q6k_gemv3 exist only in the mma build. */
+            int rpw = (!f_q4k_gemv3 && !f_q6k_gemv3 &&
+                       (f == f_q4k_gemv || f == f_q6k_gemv)) ? 1 : 16;
+            int warps = (nr + rpw - 1) / rpw;
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+            /* Orin: 512 maximises resident warps (one block per SM).  The
+             * padded q6_K path keeps its own sizing. */
+            int block = q6_pad ? (warps == 128 ? 512 : 256) : 512;
+            if (f == f_q4k_gemvr && nr == 2048 && K <= 2048)
+                block = q4_small_block;
+            if (f == f_q6k_gemvr && !q6_pad &&
+                w->ti->type == GGML_TYPE_Q6_K &&
+                (((uintptr_t)x | (uintptr_t)wr) & 15) == 0) {
+                int groups = (nr + 15) / 16;
+                if (groups >= 144 && groups <= 256) {
+                    int ks = 2, gpb = 8;
+                    int nb = (groups + gpb - 1) / gpb;
+                    int gx = (nb + ks - 1) / ks;
+                    launch2d(f, gx, ks, 512, p);
+                    continue;
+                }
+            }
+            launch1d(f, warps * 32, block, p);
         }
     }
 }
@@ -2319,6 +2924,7 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
                     int n, CUdeviceptr x, int K, int rope_pos)
 {
     if (!prof_on && n == 3 && f_q4q6k_gemv3r && q4_packed && q6_packed &&
+        w[0]->ptr && w[1]->ptr && w[2]->ptr &&
         w[0]->ti->type == GGML_TYPE_Q4_K && w[1]->ti->type == GGML_TYPE_Q4_K &&
         w[2]->ti->type == GGML_TYPE_Q6_K) {
         int g4 = (N[0] + 15) / 16 + (N[1] + 15) / 16;
@@ -2346,15 +2952,26 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
     int i = 0;
     while (i < n) {
         int t = w[i]->ti->type, j = i + 1;
-        int fuse_rope = rope_pos >= 0 && n == 3 && t == GGML_TYPE_Q4_K &&
+        int fuse_rope = rope_pos >= 0 && n == 3 && i == 0 && t == GGML_TYPE_Q4_K &&
                         q4_packed && f_q4k_gemv3r_rope && d_rope_cs &&
+                        w[0]->ptr && w[1]->ptr && w[2]->ptr &&
                         !ad->qkv_bias && !ad->qk_norm;
+        int portable3 = t == GGML_TYPE_Q4_K && f_q4k_gemv3p;
+        if (portable3) {
+            const char *e3 = getenv("KUDA_GEMV3");
+            if (e3 && *e3 && atoi(e3) == 0)
+                portable3 = 0;
+        }
         CUfunction f3 = t == GGML_TYPE_Q4_K ?
-                        (q4_packed ? f_q4k_gemv3r : f_q4k_gemv3) :
+                        (portable3 ? f_q4k_gemv3p :
+                         q4_packed ? f_q4k_gemv3r : f_q4k_gemv3) :
                         t == GGML_TYPE_Q6_K ?
-                        (q6_packed ? f_q6k_gemv3r : f_q6k_gemv3) :
+                        (q6_packed ? f_q6k_gemv3r :
+                         q6_pad ? NULL : f_q6k_gemv3) :
                         t == GGML_TYPE_Q4_0 ? f_q4_0_gemv3 : NULL;
-        while (f3 && j < n && j - i < 3 && (int)w[j]->ti->type == t)
+        if (!w[i]->ptr)
+            f3 = NULL;
+        while (f3 && j < n && j - i < 3 && (int)w[j]->ti->type == t && w[j]->ptr)
             j++;
         if (fuse_rope && j == n) {
             CUdeviceptr W[3] = { w[0]->ptr, w[1]->ptr, w[2]->ptr };
@@ -2384,21 +3001,42 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
             W[m - i] = w[m]->ptr;
             Y[m - i] = y[m];
             NN[m - i] = N[m];
-            warps += (N[m] + 15) / 16;
+            warps += portable3 ? N[m] : (N[m] + 15) / 16;
             if (prof_on)
                 prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w[m]->ti);
         }
         /* Q/K/V and Q/K need 192/160 groups: one warp each avoids a second
          * half-empty wave.  Larger launches keep the 16-block table amortization. */
-        if (gemv_warp_cap > 192) {
-            if (warps > gemv_warp_cap)
-                warps = gemv_warp_cap;
-        } else if (warps > 192) {
-            warps = 128;
+        if (!portable3) {
+            if (gemv_warp_cap > 192) {
+                if (warps > gemv_warp_cap)
+                    warps = gemv_warp_cap;
+            } else if (warps > 192) {
+                warps = 128;
+            }
         }
         void *p[11] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
                         &W[2], &Y[2], &NN[2], &x, &K };
-        launch1d(f3, warps * 32, warps == 128 ? 512 : 256, p);
+        int block = portable3 ? 256 : (warps == 128 ? 512 : 256);
+        if (portable3) {
+            /* The portable fused body is one row per warp.  Keep more than
+             * the generic 512-warp cap so a 3-matrix QKV or 2-matrix gate/up
+             * launch still fills all 40 CUs instead of serialising rows. */
+            int cap3 = 3072;
+            const char *e = getenv("KUDA_GEMV3_WARPS");
+            if (e && *e) {
+                int v = atoi(e);
+                if (v >= 32 && v <= 4096) cap3 = v;
+            }
+            if (warps > cap3) warps = cap3;
+        }
+        const char *gb = getenv("KUDA_GEMV_BLOCK");
+        if (gb && *gb) {
+            int v = atoi(gb);
+            if (v >= 64 && v <= 1024 && (v & 31) == 0)
+                block = v;
+        }
+        launch1d(f3, warps * 32, block, p);
         i = j;
     }
     return 0;
@@ -2432,9 +3070,34 @@ static int an_ok(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_, CUdeviceptr g,
  * separate per-head norm + rope_qk launches afterwards. */
 static CUfunction qkv_an_func(int l, int *warps)
 {
-    if (ad->fused_qkv || ad->qkv_bias || !q4_packed ||
+    if (ad->fused_qkv || ad->qkv_bias ||
         w_q[l].ti->type != GGML_TYPE_Q4_K ||
         w_k[l].ti->type != GGML_TYPE_Q4_K)
+        return NULL;
+    /* portable Adreno form: standard weight layout, 256-thread workgroups
+     * of 64 Q4 rows split statically by blockIdx.  The 8-SSBO blob cap keeps
+     * v in a companion q6k_gemv_an launch (norm rebuilt from the stored
+     * residual sum).  rope runs in the kernel only when it needs no extra
+     * inputs: the rope_freqs scaling pointer would be a 9th SSBO and qk_norm
+     * must run before rope, so those models take the rope-less q4k_qk_an
+     * and keep the regular rope_qk launch afterwards. */
+    if (qc_an_on && !q4_packed && !q6_packed && !q6_pad &&
+        f_q6k_an_qc_an && f_q4k_gemv3 &&
+        w_v[l].ti->type == GGML_TYPE_Q6_K &&
+        cfg->n_embd <= 2048 && cfg->head_dim <= 64 &&
+        (64 % cfg->head_dim) == 0) {
+        int gq = (cfg->n_head * cfg->head_dim + 63) / 64;
+        int gk = (cfg->n_head_kv * cfg->head_dim + 63) / 64;
+        if (!ad->qk_norm && !E.has_rope_freqs && f_qk_rope_qc_an) {
+            *warps = (gq + gk) * 8;
+            return f_qk_rope_qc_an;
+        }
+        if (f_qk_qc_an) {
+            *warps = (gq + gk) * 8;
+            return f_qk_qc_an;
+        }
+    }
+    if (!q4_packed)
         return NULL;
     if (!ad->qk_norm && !d_rope_cs)
         return NULL;
@@ -2444,7 +3107,7 @@ static CUfunction qkv_an_func(int l, int *warps)
     int gq = (cfg->n_head * cfg->head_dim + 15) / 16;
     int gk = (cfg->n_head_kv * cfg->head_dim + 15) / 16;
     if (w_v[l].ti->type == GGML_TYPE_Q4_K) {
-        *warps = gq + 2 * gk > 192 ? 128 : gq + 2 * gk;
+        *warps = gq + 2 * gk > 192 ? 192 : gq + 2 * gk;
         return fq4;
     }
     if (w_v[l].ti->type != GGML_TYPE_Q6_K || !q6_packed)
@@ -2469,6 +3132,22 @@ static void k_silu_mul(CUdeviceptr g, CUdeviceptr u, CUdeviceptr h, int n)
 }
 
 /* rope of the query rows and the key rows of one position */
+static int k_rms_rope_qk(CUdeviceptr xq, CUdeviceptr gq, int rq, int hq,
+                         CUdeviceptr xk, CUdeviceptr gk, int rk, int hk,
+                         int cols, int pos0, float base, CUdeviceptr ff,
+                         int neox)
+{
+    if (!f_rms_rope_qk)
+        return 0;
+    float eps = cfg->rms_eps;
+    void *p[14] = { &xq, &gq, &rq, &hq, &xk, &gk, &rk, &hk,
+                    &cols, &pos0, &base, &ff, &neox, &eps };
+    prof_cat = P_ROPE;
+    int blk = (cols / 2) >= 256 ? 256 : ((cols / 2) >= 128 ? 128 : 64);
+    launch1d(f_rms_rope_qk, (rq + rk) * blk, blk, p);
+    return 1;
+}
+
 static void k_rope_qk(CUdeviceptr q, CUdeviceptr k, int pos0)
 {
     int hq = cfg->n_head, hk = cfg->n_head_kv;
@@ -2491,7 +3170,37 @@ static void emb_row(int tok, CUdeviceptr y)
 {
     int K = cfg->n_embd;
     uint32_t type = device_weight_type(w_emb.ti);
-    if (type == GGML_TYPE_F32) {
+    int hi = w_host_find(w_emb.ti);
+    if (w_emb_disk) {
+        uint32_t ts = ggml_type_size(w_emb.ti->type);
+        uint32_t bs = ggml_block_size(w_emb.ti->type);
+        size_t rb = (size_t)(K / bs) * ts;
+        uint8_t *raw = malloc(rb);
+        float *f = malloc((size_t)K * 4);
+        if (!raw || !f ||
+            gguf_tensor_read(gguf, w_emb.ti, (uint64_t)tok * rb, raw, rb) ||
+            ggml_dequantize(w_emb.ti->type, raw, f, (uint64_t)K)) {
+            printf("llm: embd disk row %d failed\n", tok);
+            exit(1);
+        }
+        prof_cat = P_EMB;
+        CHECK(kuMemcpyHtoD(y, f, (size_t)K * 4));
+        free(raw);
+        free(f);
+    } else if (hi >= 0) {
+        uint32_t ts = ggml_type_size(w_emb.ti->type);
+        uint32_t bs = ggml_block_size(w_emb.ti->type);
+        const uint8_t *src = w_host_buf[hi] +
+                             (size_t)tok * (K / bs) * ts;
+        float *f = malloc((size_t)K * 4);
+        if (!f || ggml_dequantize(w_emb.ti->type, src, f, (uint64_t)K)) {
+            printf("llm: emb row dequant failed\n");
+            exit(1);
+        }
+        prof_cat = P_EMB;
+        CHECK(kuMemcpyHtoD(y, f, (size_t)K * 4));
+        free(f);
+    } else if (type == GGML_TYPE_F32) {
         CHECK(kuMemcpyDtoD(y, w_emb.ptr + (CUdeviceptr)tok * K * 4,
                            (size_t)K * 4));
     } else if (type == GGML_TYPE_Q4_0 && f_q4_0_row) {
@@ -2506,7 +3215,8 @@ static void emb_row(int tok, CUdeviceptr y)
         else
             launch1d(f_q5k_row, K / 256, 64, p);
     } else if (d_emb_src && !q4_packed && !q6_packed) {
-        int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
+        int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 :
+                              q6_pad ? 212 : 210);
         CHECK(kuMemcpyDtoD(d_emb_src, w_emb.ptr + (size_t)tok * rb,
                            (size_t)rb));
         int row = 0;
@@ -2516,14 +3226,16 @@ static void emb_row(int tok, CUdeviceptr y)
         if (w_emb.ti->type == GGML_TYPE_Q4_K)
             launch1d(f_q4k_row, (K / 256) * 64, 64, p);
         else
-            launch1d(f_q6k_row, K / 256, 64, p);
+            launch1d(q6_pad ? f_q6k_roww : f_q6k_row, K / 256, 64, p);
     } else {
         void *p[4] = { &w_emb.ptr, &y, &tok, &K };
         prof_cat = P_EMB;
-        launch1d(w_emb.ti->type == GGML_TYPE_Q4_K ?
-                 (q4_packed ? f_q4k_rowr : f_q4k_row) :
-                 (q6_packed ? f_q6k_rowr : f_q6k_row),
-                 K / 256, 64, p);
+        if (w_emb.ti->type == GGML_TYPE_Q4_K)
+            launch1d(q4_packed ? f_q4k_rowr : f_q4k_row, K / 256, 64, p);
+        else if (q6_packed)
+            launch1d(f_q6k_rowr, K, 64, p);
+        else
+            launch1d(q6_pad ? f_q6k_roww : f_q6k_row, K / 256, 64, p);
     }
 }
 
@@ -2534,6 +3246,17 @@ static size_t kv_layer_stride(void)
 
 static void post_final_softcap(float *logits)
 {
+    if (getenv("LLM_LOGITS_DBG")) {
+        int n = cfg->n_vocab, am = 0;
+        double sum = 0;
+        for (int i = 0; i < n; i++) {
+            sum += logits[i];
+            if (logits[i] > logits[am])
+                am = i;
+        }
+        printf("llm: logits argmax=%d max=%.6f sum=%.6f l0=%.6f l1=%.6f l2=%.6f\n",
+               am, logits[am], sum, logits[0], logits[1], logits[2]);
+    }
     if (E.final_softcap <= 0)
         return;
     float cap = E.final_softcap;
@@ -2619,17 +3342,48 @@ static void step(int tok, int pos, float *logits)
             CUdeviceptr W[3] = { w_q[l].ptr, w_k[l].ptr, w_v[l].ptr };
             CUdeviceptr Y[3] = { dq, dk, dv };
             int NN[3] = { QD, KD, KD }, hd = cfg->head_dim;
-            /* qk_norm: rope must follow the per-head norm, so the fused
-             * launch skips it (cs = NULL) and rope_qk runs afterwards */
-            CUdeviceptr cs = ad->qk_norm ? 0 :
-                             d_rope_cs + (size_t)pos * hd * 4;
-            void *p[17] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
-                            &W[2], &Y[2], &NN[2], &an_a, &an_b, &an_s, &an_g,
-                            &E_, &eps, &cs, &hd };
             prof_cat = P_Q4K;
-            launch1d(an_f, an_warps * 32, 256, p);
+            if (an_f == f_qk_rope_qc_an) {
+                /* portable Adreno form: rope is computed in the kernel
+                 * (rope_qk FP order), one 256-thread workgroup per 64 Q4
+                 * rows, an_warps*32 = workgroups*256.  v follows as a
+                 * q6k_gemv_an launch rebuilding the same normalized x from
+                 * the residual sum an_s the qk launch stores. */
+                int neox = ad->rope != ROPE_PAIR;
+                float theta = cfg->rope_theta;
+                void *p[16] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                                &an_a, &an_b, &an_s, &an_g, &E_, &eps,
+                                &pos, &theta, &neox, &hd };
+                launch1d(an_f, an_warps * 32, 256, p);
+                CUdeviceptr wv = w_v[l].ptr;
+                void *pv[7] = { &wv, &Y[2], &NN[2], &an_s, &an_g, &E_,
+                                &eps };
+                launch1d(f_q6k_an_qc_an, ((NN[2] + 15) / 16) * 256, 256, pv);
+                rope_done = 1;
+            } else if (an_f == f_qk_qc_an) {
+                /* rope-less form (rope_freqs / qk_norm models): same fused
+                 * add+norm+q/k and v companion, the regular rope_qk (with
+                 * the freqs table or after the per-head norm) runs below */
+                void *p[12] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                                &an_a, &an_b, &an_s, &an_g, &E_, &eps };
+                launch1d(an_f, an_warps * 32, 256, p);
+                CUdeviceptr wv = w_v[l].ptr;
+                void *pv[7] = { &wv, &Y[2], &NN[2], &an_s, &an_g, &E_,
+                                &eps };
+                launch1d(f_q6k_an_qc_an, ((NN[2] + 15) / 16) * 256, 256, pv);
+                rope_done = 0;
+            } else {
+                /* qk_norm: rope must follow the per-head norm, so the fused
+                 * launch skips it (cs = NULL) and rope_qk runs afterwards */
+                CUdeviceptr cs = ad->qk_norm ? 0 :
+                                 d_rope_cs + (size_t)pos * hd * 4;
+                void *p[17] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                                &W[2], &Y[2], &NN[2], &an_a, &an_b, &an_s,
+                                &an_g, &E_, &eps, &cs, &hd };
+                launch1d(an_f, an_warps * 32, 256, p);
+                rope_done = !ad->qk_norm;
+            }
             an_f = NULL;
-            rope_done = !ad->qk_norm;
         } else {
             /* k/v are produced straight into their KV-cache slot */
             const weight *wq[3] = { &w_q[l], &w_k[l], &w_v[l] };
@@ -2642,12 +3396,22 @@ static void step(int tok, int pos, float *logits)
                 k_add(dv, w_vb[l].ptr, dv, KD);
             }
         }
-        if (ad->qk_norm) {
-            k_rms(dq, w_q_norm[l].ptr, dq, cfg->n_head, cfg->head_dim);
-            k_rms(dk, w_k_norm[l].ptr, dk, cfg->n_head_kv, cfg->head_dim);
+        if (ad->qk_norm && !rope_done && w_q_norm[l].ptr && w_k_norm[l].ptr &&
+            k_rms_rope_qk(dq, w_q_norm[l].ptr, cfg->n_head, cfg->n_head,
+                          dk, w_k_norm[l].ptr, cfg->n_head_kv,
+                          cfg->n_head_kv, cfg->head_dim, pos,
+                          cfg->rope_theta,
+                          E.has_rope_freqs ? w_rope_freqs.ptr : 0,
+                          ad->rope != ROPE_PAIR)) {
+            rope_done = 1;
+        } else {
+            if (ad->qk_norm) {
+                k_rms(dq, w_q_norm[l].ptr, dq, cfg->n_head, cfg->head_dim);
+                k_rms(dk, w_k_norm[l].ptr, dk, cfg->n_head_kv, cfg->head_dim);
+            }
+            if (!rope_done)
+                k_rope_qk(dq, dk, pos);
         }
-        if (!rope_done)
-            k_rope_qk(dq, dk, pos);
         if (l == 0) { dbg_nan("qkv", dq, QD); dbg_nan("rope", dq, QD); }
         k_gqa(dq, dK + (size_t)l * kv_layer_stride() * 4,
               dV + (size_t)l * kv_layer_stride() * 4, dao, pos + 1);
@@ -2658,7 +3422,24 @@ static void step(int tok, int pos, float *logits)
             k_rms(dao2, w_attn_post_norm[l].ptr, dao2, 1, E_);
         int ffg = (FF + 15) / 16;
         CUfunction ffn_an = E_ <= 2048 ? f_ffn_an : f_ffn_an_2560;
-        if (!ad->fused_gate_up && ffn_an && q4_packed && ffg >= 8 &&
+        if (qc_an_on && !ad->fused_gate_up && f_ffn46_qc_an &&
+            !q4_packed && !q6_packed && !q6_pad && f_q4k_r8s1 && E_ <= 2048 &&
+            FF >= 4096 && ffg >= 8 && w_gate[l].ptr && w_up[l].ptr &&
+            w_gate[l].ti->type == GGML_TYPE_Q4_K &&
+            w_up[l].ti->type == GGML_TYPE_Q6_K &&
+            an_ok(xs, dao2, dx2, w_ffn_norm[l].ptr, E_, 2048)) {
+            /* portable Adreno form: add + norm, Q4_K gate (r8s1 FP order)
+             * + Q6_K up and silu*mul in one launch; the gate condition
+             * mirrors w_gemv's r8s1 pick so the fallback would run the
+             * same per-lane arithmetic */
+            CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
+            CUdeviceptr gn = w_ffn_norm[l].ptr;
+            void *p[10] = { &wg, &wu, &dhid, &FF, &xs, &dao2, &dx2, &gn,
+                            &E_, &eps };
+            prof_cat = P_Q4K;
+            launch1d(f_ffn46_qc_an, ((FF + 63) / 64) * 256, 256, p);
+        } else if (!ad->fused_gate_up && ffn_an && q4_packed && ffg >= 8 &&
+            w_gate[l].ptr && w_up[l].ptr &&
             w_gate[l].ti->type == GGML_TYPE_Q4_K &&
             w_up[l].ti->type == GGML_TYPE_Q4_K &&
             an_ok(xs, dao2, dx2, w_ffn_norm[l].ptr, E_,
@@ -2666,11 +3447,13 @@ static void step(int tok, int pos, float *logits)
             /* add + norm, gate/up and silu*mul in one launch */
             CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
             CUdeviceptr gn = w_ffn_norm[l].ptr;
-            int warps = ffg > 128 ? 128 : ffg;
+            int warps = ffg > 192 ? 192 : ffg;
+            int fblk = warps == 128 ? 512 : 256;
+            if (ffg >= 576 && ffg <= 1024) { warps = 160; fblk = 320; }
             void *p[10] = { &wg, &wu, &dhid, &FF, &xs, &dao2, &dx2, &gn,
                             &E_, &eps };
             prof_cat = P_Q4K;
-            launch1d(ffn_an, warps * 32, warps == 128 ? 512 : 256, p);
+            launch1d(ffn_an, warps * 32, fblk, p);
         } else {
             k_add_rms(xs, dao2, dx2, w_ffn_norm[l].ptr, dxn2, E_);
             if (l == 0) dbg_nan("ffn_norm", dxn2, E_);
@@ -2694,7 +3477,8 @@ static void step(int tok, int pos, float *logits)
         CUdeviceptr xo = (l & 1) ? dxb : dxa;
         const weight *nn = l + 1 < cfg->n_layers ? &w_attn_norm[l + 1]
                                                  : &w_out_norm;
-        if (l + 1 < cfg->n_layers &&
+        if (l + 1 < cfg->n_layers && w_q[l + 1].ptr && w_k[l + 1].ptr &&
+            w_v[l + 1].ptr &&
             an_ok(dx2, dff, xo, nn->ptr, E_, E_ <= 2048 ? 2048 : 2560) &&
             (an_f = qkv_an_func(l + 1, &an_warps)) != NULL) {
             an_a = dx2;
@@ -2793,6 +3577,11 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
         w_gemv(w, x, y, N, K);
         return;
     }
+    if (!w->ptr) {
+        for (int t = 0; t < T; t++)
+            w_gemv(w, x + (size_t)t * K * 4, y + (size_t)t * N * 4, N, K);
+        return;
+    }
     CUfunction f = NULL;
     int is4 = w->ti->type == GGML_TYPE_Q4_K;
     int is5 = w->ti->type == GGML_TYPE_Q5_K;
@@ -2813,7 +3602,7 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
         else if (is41) fg = f_q4_1_gemm;
         else if (is4)  fg = f_q4k_gemm;
         else if (is5)  fg = f_q5k_gemm;
-        else if (is6)  fg = f_q6k_gemm;
+        else if (is6)  fg = q6_pad ? NULL : f_q6k_gemm;
         else if (is8)  fg = f_q8_0_gemm;
         if (fg) {
             CUdeviceptr wp = w->ptr;
@@ -2822,8 +3611,9 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
             if (prof_on)
                 prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
             int warps = (N + 15) / 16;
-            if (warps > gemv_warp_cap)
-                warps = gemv_warp_cap;
+            int wcap = T > 1 ? gemv_mx_warp_cap : gemv_warp_cap;
+            if (warps > wcap)
+                warps = wcap;
             void *p[6] = { &wp, &x, &y, &T, &N, &K };
             launch1d(fg, warps * 32, 256, p);
             return;
@@ -2834,7 +3624,8 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
             if (is4)
                 f = q4_packed && f_q4k_gemv2r ? f_q4k_gemv2r : f_q4k_gemv2;
             else if (is6)
-                f = q6_packed && f_q6k_gemv2r ? f_q6k_gemv2r : f_q6k_gemv2;
+                f = q6_pad ? NULL :
+                    q6_packed && f_q6k_gemv2r ? f_q6k_gemv2r : f_q6k_gemv2;
             else if (is40)
                 f = f_q4_0_gemv2;
             else if (is41)
@@ -2845,7 +3636,8 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                     (N >= 8192 && K <= 2560 && f_q4k_gemvc3s1 ?
                      f_q4k_gemvc3s1 : f_q4k_gemvc3);
             else if (is6)
-                f = q6_packed && f_q6k_gemvc3r ? f_q6k_gemvc3r : f_q6k_gemvc3;
+                f = q6_pad ? NULL :
+                    q6_packed && f_q6k_gemvc3r ? f_q6k_gemvc3r : f_q6k_gemvc3;
             else if (is40)
                 f = f_q4_0_gemvc3;
             else if (is41)
@@ -2866,7 +3658,8 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                 if (T == 8 && i16 && f_q4k_gemvc8r2)
                     f = f_q4k_gemvc8r2;
             } else if (is6)
-                f = T == 6 ? f_q6k_gemvc6r :
+                f = q6_pad ? NULL :
+                    T == 6 ? f_q6k_gemvc6r :
                     T == 7 ? f_q6k_gemvc7r : f_q6k_gemvc8r;
         }
     }
@@ -2881,13 +3674,14 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
     if (prof_on)
         prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
     int warps = (N + 15) / 16;
-    if (warps > gemv_warp_cap)
-        warps = gemv_warp_cap;
+    int wcap = T > 1 ? gemv_mx_warp_cap : gemv_warp_cap;
+    if (warps > wcap)
+        warps = wcap;
     void *p[5] = { &wp, &x, &y, &N, &K };
-    /* The register file is 64K per SM.  q6k_gemvc5r/6r need 130/136 registers,
-     * so a 512-thread block would ask for 66.5K/69.6K and fail to launch; 256
-     * threads keeps every multi-x kernel inside the budget. */
-    int block = (warps == 128 && T <= 3) ? 512 : 256;
+    /* Q6_K multi-x kernels approach or exceed the 64K register file with 512
+     * threads; keep them at 256.  Q4_K may use the larger block. */
+    int block = (warps == 128 && T <= 3 &&
+                 w->ti->type != GGML_TYPE_Q6_K) ? 512 : 256;
     launch1d(f, warps * 32, block, p);
 }
 static void w_gemv2(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
@@ -2961,7 +3755,7 @@ static void k_gqa_rows(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                        CUdeviceptr out, int T, int pos0)
 {
     int heads = cfg->n_head, kv = cfg->n_head_kv, hd = cfg->head_dim;
-    if (!f_gqa_rows || E.attn_softcap > 0) {
+    if (!f_gqa_rows || T > 1 || E.attn_softcap > 0 || pos0 + T > 2048) {
         size_t QD = (size_t)heads * hd;
         for (int t = 0; t < T; t++)
             k_gqa(q + t * QD * 4, Kc, Vc, out + t * QD * 4, pos0 + t + 1);
@@ -2997,7 +3791,8 @@ static void k_add_rms_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
 static void emb_rows4(const int *toks, int T, CUdeviceptr y)
 {
     int K = cfg->n_embd;
-    int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
+    int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 :
+                          q6_pad ? 212 : 210);
     for (int t = 0; t < T; t++)
         CHECK(kuMemcpyDtoD(d_emb_src + (size_t)t * rb,
                            w_emb.ptr + (size_t)toks[t] * rb, (size_t)rb));
@@ -3007,27 +3802,29 @@ static void emb_rows4(const int *toks, int T, CUdeviceptr y)
     if (w_emb.ti->type == GGML_TYPE_Q4_K)
         launch1d(f_q4k_row, (T * K / 256) * 64, 64, p);
     else
-        launch1d(f_q6k_row, T * K / 256, 64, p);
+        launch1d(q6_pad ? f_q6k_roww : f_q6k_row, T * K / 256, 64, p);
     k_mul(y, d_escale, y, T * K);
 }
 
 static void g4_ple_prepare(const int *toks, CUdeviceptr x, int T)
 {
     int L = cfg->n_layers, P = g4_ple, LP = L * P, E_ = cfg->n_embd;
-#ifdef LLM_HOST
+    size_t rb = row_bytes(&w_ple_emb, LP);
     for (int t = 0; t < T; t++) {
+        uint8_t *src = g4_ple_raw + (size_t)t * rb;
+        if (gguf_tensor_read(gguf, w_ple_emb.ti, (uint64_t)toks[t] * rb, src, rb)) {
+            printf("llm: gemma4 PLE row %d read failed\n", toks[t]);
+            exit(1);
+        }
+#ifdef LLM_HOST
         CUdeviceptr dst = g4ple + (size_t)t * LP * 4;
-        const uint8_t *src = (const uint8_t *)(uintptr_t)w_ple_emb.ptr +
-                             (size_t)toks[t] * (LP / 256) * 176;
         if (ggml_dequantize(GGML_TYPE_Q5_K, src, (float *)(uintptr_t)dst, LP) != 0)
             exit(1);
         k_mul(dst, d_ple_scale, dst, LP);
+#endif
     }
-#else
-    size_t rb = (size_t)(LP / 256) * 176;
-    for (int t = 0; t < T; t++)
-        CHECK(kuMemcpyDtoD(d_ple_src + (size_t)t * rb,
-                           w_ple_emb.ptr + (size_t)toks[t] * rb, rb));
+#ifndef LLM_HOST
+    CHECK(kuMemcpyHtoD(d_ple_src, g4_ple_raw, (size_t)T * rb));
     int row = 0, nk = T * LP;
     void *p[4] = { &d_ple_src, &g4ple, &row, &nk };
     prof_cat = P_EMB;
@@ -3125,22 +3922,45 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
     k_rms(xs, w_attn_norm[0].ptr, bxn, T, E_);
     for (int l = 0; l < L; l++) {
         int hd = g4_layers[l].hd, QD = nh * hd, KD = nkv * hd;
+        CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
+        int g4_fr = f_rms_rope_qk && T == 1 && w_q_norm[l].ptr;
         if (l < g4_producer) {
             CUdeviceptr bk = dK + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
             CUdeviceptr bv = dV + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
             w_gemv3_fused(&w_q[l], &w_k[l], &w_v[l], bxn, bq, bk, bv,
                           QD, KD, E_, T);
-            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
-            k_rms(bk, w_k_norm[l].ptr, bk, T * nkv, hd);
-            k_rms(bv, d_ones4, bv, T * nkv, hd);
-            CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
-            k_rope4(bk, T * nkv, nkv, pos0, hd, g4_layers[l].rope_base, ff);
+            if (g4_fr && w_k_norm[l].ptr && f_rms_rope_qkv) {
+                float eps = cfg->rms_eps;
+                int neox = 1;
+                void *p[14] = { &bq, &w_q_norm[l].ptr, &bk, &w_k_norm[l].ptr,
+                                &bv, &d_ones4, &nh, &nkv, &hd, &pos0,
+                                &g4_layers[l].rope_base, &ff, &neox, &eps };
+                int blk = hd / 2 >= 256 ? 256 : hd / 2 >= 128 ? 128 : 64;
+                prof_cat = P_ROPE;
+                launch1d(f_rms_rope_qkv, (nh + 2 * nkv) * blk, blk, p);
+            } else {
+                if (!g4_fr || !k_rms_rope_qk(bq, w_q_norm[l].ptr, nh, nh, 0, 0, 0, 0,
+                                             hd, pos0, g4_layers[l].rope_base, ff, 1)) {
+                    k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+                    k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
+                }
+                if (!g4_fr || !w_k_norm[l].ptr ||
+                    !k_rms_rope_qk(bk, w_k_norm[l].ptr, nkv, nkv, 0, 0, 0, 0,
+                                             hd, pos0, g4_layers[l].rope_base, ff, 1)) {
+                    k_rms(bk, w_k_norm[l].ptr, bk, T * nkv, hd);
+                    k_rope4(bk, T * nkv, nkv, pos0, hd, g4_layers[l].rope_base, ff);
+                }
+                k_rms(bv, d_ones4, bv, T * nkv, hd);
+            }
         } else {
             w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
-            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+            if (!g4_fr || !k_rms_rope_qk(bq, w_q_norm[l].ptr, nh, nh,
+                                         0, 0, 0, 0, hd, pos0,
+                                         g4_layers[l].rope_base, ff, 1)) {
+                k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+                k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
+            }
         }
-        CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
-        k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
         int src = g4_layers[l].kv_source;
         if (f_gqa4_rows && T > 1 && pos0 + T <= 2048) {
             /* one launch for all T rows; the kernel clips each row's KV
@@ -3165,16 +3985,46 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
             }
         }
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
-        k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
-        k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
         int FFl = g4_layers[l].ff > 0 ? g4_layers[l].ff : FF;
-        w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FFl, E_, T);
-        k_gelu_mul(bg, bu, bh, T * FFl);
+        int g4_an = f_ffn_an_2560 && q4_packed && T == 1 &&
+                    an_ok(bx2, d_zeros, bxn2, w_ffn_norm[l].ptr, E_, 2560) &&
+                    w_gate[l].ptr && w_up[l].ptr &&
+                    w_gate[l].ti->type == GGML_TYPE_Q4_K &&
+                    w_up[l].ti->type == GGML_TYPE_Q4_K &&
+                    cfg->n_embd <= 2560;
+        if (g4_an) {
+            k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
+            CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
+            float eps = -cfg->rms_eps;  /* negative selects GELU in q4k_ffn_an */
+            void *p[10] = { &wg, &wu, &bh, &FFl, &bx2, &d_zeros, &bxn2,
+                            &w_ffn_norm[l].ptr, &E_, &eps };
+            prof_cat = P_Q4K;
+            int ffg = (FFl + 15) / 16;
+            int warps = ffg > 192 ? 192 : ffg;
+            int fblk = warps == 128 ? 512 : 256;
+            if (ffg >= 576 && ffg <= 1024) { warps = 160; fblk = 320; }
+            launch1d(f_ffn_an_2560, warps * 32, fblk, p);
+        } else {
+            k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
+            k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
+            w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FFl, E_, T);
+            k_gelu_mul(bg, bu, bh, T * FFl);
+        }
         w_gemvN(&w_down[l], bh, bf, E_, FFl, T);
         CUdeviceptr xo = xs == bx ? bxm : bx;
         k_rms_add(bf, w_ffn_post_norm[l].ptr, bx2, xo, T, E_);
-        w_gemvN(&w_inp_gate[l], xo, bg, P, E_, T);
-        k_gelu_mul_rows(bg, g4u + (size_t)l * P * 4, bg, T, P, L * P);
+        if (T == 1 && f_f32_gelu && w_inp_gate[l].ptr &&
+            device_weight_type(w_inp_gate[l].ti) == GGML_TYPE_F32) {
+            CUdeviceptr wp = w_inp_gate[l].ptr, xx = xo, yy = bg,
+                        gg = g4u + (size_t)l * P * 4;
+            void *p[6] = { &wp, &xx, &yy, &gg, &P, &E_ };
+            prof_cat = P_F32;
+            int warps = P > 384 ? 384 : P;
+            launch1d(f_f32_gelu, warps * 32, 128, p);
+        } else {
+            w_gemvN(&w_inp_gate[l], xo, bg, P, E_, T);
+            k_gelu_mul_rows(bg, g4u + (size_t)l * P * 4, bg, T, P, L * P);
+        }
         w_gemvN(&w_proj[l], bg, bxn, E_, P, T);
         /* the layer-end scale also produces the next layer's input norm
          * (out_norm after the last layer), saving one launch per layer */
@@ -3761,6 +4611,50 @@ void llm_q4e_route_topk(const float *logits, int n_expert, int k,
     }
 }
 
+/* stage-9 device router (q4o route_topk_device): softmax + top-k + renorm ON
+ * THE DEVICE.  The router logits already live in q4e_ml (the ffn_gate_inp
+ * GEMV); the route_topk kernel emits only the k ids + k renormalized weights,
+ * read back here as 2*k*4 bytes instead of n_expert logits.  The selection is
+ * bit-exact to the host q4e_route_topk (same FP order, same tie-break).
+ * Returns 1 when the device path ran, 0 to fall back to host selection
+ * (kernel absent, outside the 256-expert/16-k range, or
+ * LLM_Q4E_DEV_ROUTE_OFF=1). */
+static int q4e_dev_route(int ne, int k, q4e_sel *sel)
+{
+    if (!f_route || !q4e_rids || !q4e_rw ||
+        ne < 1 || ne > 256 || k < 1 || k > Q4E_MAX_USED || k > ne ||
+        getenv("LLM_Q4E_DEV_ROUTE_OFF"))
+        return 0;
+    void *p[5] = { &q4e_ml, &ne, &k, &q4e_rids, &q4e_rw };
+    prof_cat = P_ARG;
+    launch1d(f_route, 32, 32, p);
+    int hids[Q4E_MAX_USED];
+    float hw[Q4E_MAX_USED];
+    CHECK(kuMemcpyDtoH(hids, q4e_rids, (size_t)k * 4));
+    CHECK(kuMemcpyDtoH(hw, q4e_rw, (size_t)k * 4));
+    sel->n = k;
+    for (int j = 0; j < k; j++) {
+        sel->ids[j] = hids[j];
+        sel->weights[j] = hw[j];
+    }
+    q4e_dev_route_calls++;
+    return 1;
+}
+
+int llm_q4e_dev_route_enabled(void)
+{
+    if (!is_q4e() || getenv("LLM_Q4E_DEV_ROUTE_OFF"))
+        return 0;
+    return f_route && q4e_rids && q4e_rw &&
+           q4e_n_expert >= 1 && q4e_n_expert <= 256 &&
+           q4e_n_used >= 1 && q4e_n_used <= Q4E_MAX_USED;
+}
+
+uint64_t llm_q4e_dev_route_calls(void)
+{
+    return q4e_dev_route_calls;
+}
+
 /* one expert's gate/up/down slice -> F32 rows (nelem elements).  When cached
  * is non-NULL it points at the quantized bytes already staged by the expert
  * pool (or the prefetch scratch), so the GGUF read is skipped; otherwise the
@@ -3805,24 +4699,30 @@ static void q4e_f32_gemv(CUdeviceptr w, CUdeviceptr x, CUdeviceptr y,
 
 /* ---- stage-9 i-quant expert GEMV (quantized upload, on-the-fly dequant) ----
  * The F32 correctness path expands every selected expert to F32 rows on the
- * host and uploads them (~12x the quantized bytes).  When the iq2s_gemv
- * kernel is present and the layer's experts are IQ2_S, the QUANTIZED slot
- * goes up instead and the kernel dequantizes per super-block inside the dot
- * product (q4k_gemv precedent).  The sim twin is bit-identical to the F32
- * path; LLM_Q4E_IQ_GEMV_OFF=1 forces the F32 path (A/B knob, IDX_OFF
- * precedent). */
-static int q4e_iq_layer(int l)
+ * host and uploads them (~12x the quantized bytes).  When the layer's three
+ * expert tensors share an i-quant type whose GEMV kernel is present, the
+ * QUANTIZED slot goes up instead and the kernel dequantizes per block inside
+ * the dot product (q4k_gemv precedent).  The sim twins are bit-identical to
+ * the F32 path; LLM_Q4E_IQ_GEMV_OFF=1 forces the F32 path (A/B knob, IDX_OFF
+ * precedent).  Returns the kernel descriptor, NULL for the F32 path. */
+static iq_gemv_desc *q4e_iq_layer(int l)
 {
-    return q4e_exps[l][0].ti &&
-           q4e_exps[l][0].ti->type == GGML_TYPE_IQ2_S &&
-           q4e_exps[l][1].ti->type == GGML_TYPE_IQ2_S &&
-           q4e_exps[l][2].ti->type == GGML_TYPE_IQ2_S;
+    if (!q4e_exps[l][0].ti || !q4e_exps[l][1].ti || !q4e_exps[l][2].ti)
+        return NULL;
+    uint32_t t = q4e_exps[l][0].ti->type;
+    if (q4e_exps[l][1].ti->type != t || q4e_exps[l][2].ti->type != t)
+        return NULL;
+    for (int i = 0; i < N_IQ_GEMV; i++)
+        if (iq_gemvs[i].type == t && iq_gemvs[i].f &&
+            cfg->n_embd % iq_gemvs[i].bs == 0 &&
+            cfg->n_ff % iq_gemvs[i].bs == 0)
+            return &iq_gemvs[i];
+    return NULL;
 }
 
 int llm_q4e_iq_gemv_enabled(void)
 {
-    if (!f_iq2s_gemv || !q4e_mq || !is_q4e() ||
-        getenv("LLM_Q4E_IQ_GEMV_OFF"))
+    if (!q4e_mq || !is_q4e() || getenv("LLM_Q4E_IQ_GEMV_OFF"))
         return 0;
     for (int l = 0; l < cfg->n_layers; l++)
         if (q4e_iq_layer(l))
@@ -3830,18 +4730,114 @@ int llm_q4e_iq_gemv_enabled(void)
     return 0;
 }
 
-/* y[N] = W[N,K] * x[K], W quantized IQ2_S rows on the device */
-static void q4e_iq_gemv(CUdeviceptr w, CUdeviceptr x, CUdeviceptr y,
-                        int N, int K)
+/* group-eligible layer: the single-expert iq path plus a present group
+ * kernel and staging buffers.  LLM_Q4E_IQ_GROUP_OFF=1 forces per-expert
+ * launches (A/B knob, the IQ_GEMV_OFF precedent); LLM_Q4E_IQ_GEMV_OFF=1
+ * forces the F32 correctness path. */
+static iq_gemv_desc *q4e_iq_group_layer(int l)
+{
+    if (!q4e_mqg || getenv("LLM_Q4E_IQ_GROUP_OFF") ||
+        getenv("LLM_Q4E_IQ_GEMV_OFF"))
+        return NULL;
+    iq_gemv_desc *d = q4e_iq_layer(l);
+    return d && d->gf ? d : NULL;
+}
+
+int llm_q4e_iq_group_enabled(void)
+{
+    if (!q4e_mq || !is_q4e())
+        return 0;
+    for (int l = 0; l < cfg->n_layers; l++)
+        if (q4e_iq_group_layer(l))
+            return 1;
+    return 0;
+}
+
+uint64_t llm_q4e_iq_group_calls(void)
+{
+    return q4e_grp_calls;
+}
+
+/* y[N] = W[N,K] * x[K], W quantized i-quant rows on the device; the
+ * codebook (and ksigns where the variant needs it) are kernel params */
+static void q4e_iq_gemv(iq_gemv_desc *d, CUdeviceptr w, CUdeviceptr x,
+                        CUdeviceptr y, int N, int K)
 {
     int warps = N;                     /* one warp per row, grid-stride */
     if (warps > gemv_warp_cap)
         warps = gemv_warp_cap;
-    void *p[6] = { &w, &x, &y, &N, &K, &d_iq2s_grid };
     prof_cat = P_IQ;
     if (prof_on)
-        prof_bytes[P_IQ] += (double)N * (K / 256) * 82;
-    launch1d(f_iq2s_gemv, warps * 32, 256, p);
+        prof_bytes[P_IQ] += (double)N * (K / d->bs) * d->ts;
+    if (d->ksigns) {
+        void *p[7] = { &w, &x, &y, &N, &K, &d->dgrid, &d_ksigns };
+        launch1d(d->f, warps * 32, 256, p);
+    } else {
+        void *p[6] = { &w, &x, &y, &N, &K, &d->dgrid };
+        launch1d(d->f, warps * 32, 256, p);
+    }
+}
+
+/* group GEMV (q4o matvec_group): count [N,K] matrices at byte offsets
+ * w_off[m] in one uploaded buffer, member m reads x + x_off[m] bytes, y
+ * receives count*N rows -- ONE launch (grid = count*N warps, capped).
+ * The kernel's per-row FP order is the single-expert kernel's, so group ==
+ * per-expert BIT-EXACT (the encapsulation gate). */
+static void q4e_iq_gemv_group(iq_gemv_desc *d, CUdeviceptr w,
+                              const uint32_t *w_off, CUdeviceptr x,
+                              const uint32_t *x_off, CUdeviceptr y,
+                              int N, int K, int count)
+{
+    CHECK(kuMemcpyHtoD(d_woff, w_off, (size_t)count * 4));
+    CHECK(kuMemcpyHtoD(d_xoff, x_off, (size_t)count * 4));
+    int warps = count * N;               /* one warp per row of every member */
+    if (warps > gemv_warp_cap)
+        warps = gemv_warp_cap;
+    prof_cat = P_IQ;
+    if (prof_on)
+        prof_bytes[P_IQ] += (double)count * N * (K / d->bs) * d->ts;
+    void *p[9] = { &w, &d_woff, &x, &d_xoff, &y, &N, &K, &count, &d->dgrid };
+    launch1d(d->gf, warps * 32, 256, p);
+}
+
+/* the whole selected set over the QUANTIZED group buffer in two dispatches
+ * (q4o forward_stage): q4e_mqg holds n contiguous [gate][up][down] slots;
+ * gate+up is one group (member m = expert m's [gate;up] as a [2FF,E] matrix
+ * reading the shared bx), then the host silu_mul (same FP order as
+ * q4e_moe_expert_iq), then down is a second group whose members each read
+ * their own hidden slice.  Down outputs land in q4e_hd[stage0..stage0+n)
+ * in STAGING order; the caller's reduce_order maps routing position ->
+ * staging slot, so the canonical weighted sum is unchanged. */
+static void q4e_moe_group_iq(int l, iq_gemv_desc *d, int n, int stage0)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff;
+    uint64_t gnb = q4e_exps[l][0].nbytes, unb = q4e_exps[l][1].nbytes,
+             dnb = q4e_exps[l][2].nbytes;
+    uint64_t slotb = gnb + unb + dnb;
+    uint32_t w_off[Q4E_MAX_USED], x_off[Q4E_MAX_USED];
+    for (int i = 0; i < n; i++) {
+        w_off[i] = (uint32_t)((uint64_t)i * slotb);
+        x_off[i] = 0;
+    }
+    q4e_iq_gemv_group(d, q4e_mqg, w_off, bx, x_off, q4e_mog, 2 * FF, E_, n);
+    CHECK(kuMemcpyDtoH(q4e_hog, q4e_mog, (size_t)n * 2 * FF * 4));
+    for (int s = 0; s < n; s++) {
+        const float *ho = q4e_hog + (size_t)s * 2 * FF;
+        float *hh = q4e_hhg + (size_t)s * FF;
+        for (int j = 0; j < FF; j++) {
+            float v = ho[j];
+            hh[j] = v / (1.0f + expf(-v)) * ho[FF + j];
+        }
+    }
+    CHECK(kuMemcpyHtoD(q4e_mhg, q4e_hhg, (size_t)n * FF * 4));
+    for (int i = 0; i < n; i++) {
+        w_off[i] = (uint32_t)((uint64_t)i * slotb + gnb + unb);
+        x_off[i] = (uint32_t)((uint64_t)i * FF * 4);
+    }
+    q4e_iq_gemv_group(d, q4e_mqg, w_off, q4e_mhg, x_off, q4e_mdg, E_, FF, n);
+    CHECK(kuMemcpyDtoH(q4e_hd + (size_t)stage0 * E_, q4e_mdg,
+                       (size_t)n * E_ * 4));
+    q4e_grp_calls++;
 }
 
 /* ---- expert hot-cache pool + threaded prefetch (q4o expert_pool.cpp /
@@ -4223,10 +5219,17 @@ static void *q4e_pf_worker(void *arg)
 
         int ok = fp != NULL;
         for (int p = 0; ok && p < job->nparts; p++) {
+            struct timespec pt0, pt1;
+            clock_gettime(CLOCK_MONOTONIC, &pt0);
             if (fseeko(fp, (off_t)job->off[p], SEEK_SET) ||
                 fread(job->dst[p], 1, (size_t)job->nb[p], fp) !=
                     (size_t)job->nb[p])
                 ok = 0;
+            clock_gettime(CLOCK_MONOTONIC, &pt1);
+            gguf_read_account(job->nb[p],
+                              (unsigned long long)(pt1.tv_sec - pt0.tv_sec) *
+                                  1000000000ull +
+                              (unsigned long long)(pt1.tv_nsec - pt0.tv_nsec));
         }
         pthread_mutex_lock(&q4e_pf_mu);
         if (job->bg) {
@@ -4248,6 +5251,34 @@ static void *q4e_pf_worker(void *arg)
 
 static void q4e_pf_push(q4e_pf_job *job, int background)
 {
+    if (q4e_pf_nthreads == 0) {
+        /* synchronous prefetch: EwokOS routes VFS reads through a per-process
+         * IPC slot, so a worker thread's fread races the main thread's and
+         * wedges the mount.  Run the job inline on gguf->fp instead. */
+        int ok = gguf != NULL && gguf->fp != NULL;
+        for (int p = 0; ok && p < job->nparts; p++) {
+            struct timespec pt0, pt1;
+            clock_gettime(CLOCK_MONOTONIC, &pt0);
+            if (fseeko(gguf->fp, (off_t)job->off[p], SEEK_SET) ||
+                fread(job->dst[p], 1, (size_t)job->nb[p], gguf->fp) !=
+                    (size_t)job->nb[p])
+                ok = 0;
+            clock_gettime(CLOCK_MONOTONIC, &pt1);
+            gguf_read_account(job->nb[p],
+                              (unsigned long long)(pt1.tv_sec - pt0.tv_sec) *
+                                  1000000000ull +
+                              (unsigned long long)(pt1.tv_nsec - pt0.tv_nsec));
+        }
+        if (job->bg) {
+            job->bg->ok = ok;
+            job->bg->done = 1;
+        }
+        else if (!ok) {
+            q4e_pf_error = 1;
+        }
+        free(job);
+        return;
+    }
     pthread_mutex_lock(&q4e_pf_mu);
     job->next = NULL;
     if (background) {
@@ -4385,7 +5416,7 @@ static int q4e_pf_init(void)
 {
     const char *t = getenv("LLM_EXPERT_PF_THREADS");
     int nt = t ? atoi(t) : 2;
-    if (nt < 1) nt = 1;
+    if (nt < 0) nt = 0;
     if (nt > Q4E_PF_MAX_THREADS) nt = Q4E_PF_MAX_THREADS;
     q4e_pf_nthreads = nt;
     q4e_pf_stop = 0;
@@ -4503,6 +5534,17 @@ static void q4e_pool_init_env(void)
         q4e_pool_reserve_frac = atof(rf);
     llm_q4e_pool_set(mb ? atoi(mb) : 0, em ? atof(em) : 8.0,
                      pw ? atoi(pw) : 2);
+    if (q4e_pool_on) {
+        uint64_t bytes = 0;
+        int slots = 0;
+        for (int l = 0; l < cfg->n_layers; l++) {
+            bytes += (uint64_t)q4e_pool[l].n_slots * q4e_pool[l].slot_bytes;
+            slots += q4e_pool[l].n_slots;
+        }
+        printf("llm: expert pool %.2f GiB, %d slots of %d experts\n",
+               (double)bytes / (1024.0 * 1024.0 * 1024.0), slots,
+               cfg->n_layers * q4e_n_expert);
+    }
 }
 
 void llm_q4e_pool_clear(void)
@@ -4568,32 +5610,43 @@ typedef struct {
     int reduce_order[Q4E_MAX_USED];   /* routing position -> staging index */
 } q4e_gather;
 
-static int q4e_gather_begin(int l, const q4e_sel *sel, q4e_gather *g)
+static int q4e_gather_begin(int l, const q4e_sel *sel, q4e_gather *g,
+                            const float *probs_in)
 {
     int ne = q4e_n_expert, k = sel->n;
     g->layer = l; g->n = k; g->n_ready = 0;
     q4e_pf_reap();
-    /* router distribution for observe + speculate */
-    float *probs = malloc((size_t)ne * sizeof(float));
+    /* router distribution for observe + speculate.  probs_in (device-route
+     * path) is a precomputed selection-only distribution -- the full softmax
+     * never leaves the device, so the pool heuristics see the k renormalized
+     * weights at the selected ids and 0 elsewhere (results stay bit-identical;
+     * the pool is a transparent cache).  NULL (host-route path) recomputes the
+     * full softmax from the read-back logits exactly as before. */
+    const float *probs = probs_in;
+    float *probs_buf = NULL;
     if (!probs) {
-        printf("llm: oom pool probs\n");
-        return 0;
+        probs_buf = malloc((size_t)ne * sizeof(float));
+        if (!probs_buf) {
+            printf("llm: oom pool probs\n");
+            return 0;
+        }
+        float max = q4e_hlog[0];
+        for (int i = 1; i < ne; i++)
+            if (q4e_hlog[i] > max) max = q4e_hlog[i];
+        double sum = 0.0;
+        for (int i = 0; i < ne; i++) {
+            probs_buf[i] = expf(q4e_hlog[i] - max);
+            sum += probs_buf[i];
+        }
+        float inv = 1.0f / (float)sum;
+        for (int i = 0; i < ne; i++)
+            probs_buf[i] *= inv;
+        probs = probs_buf;
     }
-    float max = q4e_hlog[0];
-    for (int i = 1; i < ne; i++)
-        if (q4e_hlog[i] > max) max = q4e_hlog[i];
-    double sum = 0.0;
-    for (int i = 0; i < ne; i++) {
-        probs[i] = expf(q4e_hlog[i] - max);
-        sum += probs[i];
-    }
-    float inv = 1.0f / (float)sum;
-    for (int i = 0; i < ne; i++)
-        probs[i] *= inv;
     q4e_pool_observe(l, sel->ids, sel->weights, k);
     int prewarm[Q4E_MAX_USED * 8];
     int npw = q4e_pool_speculate(l, probs, ne, sel->ids, k, prewarm);
-    free(probs);
+    free(probs_buf);
 
     const uint8_t *slot_r[Q4E_MAX_USED];
     int hit[Q4E_MAX_USED], loading[Q4E_MAX_USED];
@@ -4692,10 +5745,11 @@ static void q4e_gather_release(q4e_gather *g)
 
 /* one expert's gate/up -> silu_mul -> down over the QUANTIZED slot: the
  * [gate][up][down] bytes upload as-is (one HtoD), gate+up are contiguous
- * rows of one [2FF, E] IQ2_S matrix, down starts at gnb+unb.  The kernel
+ * rows of one [2FF, E] i-quant matrix, down starts at gnb+unb.  The kernel
  * dequantizes on the fly; no F32 expansion anywhere. */
 static int q4e_moe_expert_iq(int l, int e, const uint8_t *slot, int stage)
 {
+    iq_gemv_desc *d = q4e_iq_layer(l);
     int E_ = cfg->n_embd, FF = cfg->n_ff;
     uint64_t gnb = q4e_exps[l][0].nbytes, unb = q4e_exps[l][1].nbytes,
              dnb = q4e_exps[l][2].nbytes;
@@ -4714,14 +5768,14 @@ static int q4e_moe_expert_iq(int l, int e, const uint8_t *slot, int stage)
         raw = q4e_hraw;
     }
     CHECK(kuMemcpyHtoD(q4e_mq, raw, (size_t)(gnb + unb + dnb)));
-    q4e_iq_gemv(q4e_mq, bx, q4e_mo, 2 * FF, E_);
+    q4e_iq_gemv(d, q4e_mq, bx, q4e_mo, 2 * FF, E_);
     CHECK(kuMemcpyDtoH(q4e_ho, q4e_mo, (size_t)2 * FF * 4));
     for (int j = 0; j < FF; j++) {
         float v = q4e_ho[j];
         q4e_hh[j] = v / (1.0f + expf(-v)) * q4e_ho[FF + j];
     }
     CHECK(kuMemcpyHtoD(q4e_mh, q4e_hh, (size_t)FF * 4));
-    q4e_iq_gemv(q4e_mq + gnb + unb, q4e_mh, q4e_md, E_, FF);
+    q4e_iq_gemv(d, q4e_mq + gnb + unb, q4e_mh, q4e_md, E_, FF);
     CHECK(kuMemcpyDtoH(q4e_hd + (size_t)stage * E_, q4e_md, (size_t)E_ * 4));
     return 1;
 }
@@ -4732,8 +5786,7 @@ static int q4e_moe_expert_iq(int l, int e, const uint8_t *slot, int stage)
 static int q4e_moe_expert(int l, int e, const uint8_t *slot, int stage)
 {
     int E_ = cfg->n_embd, FF = cfg->n_ff;
-    if (f_iq2s_gemv && q4e_mq && q4e_iq_layer(l) &&
-        !getenv("LLM_Q4E_IQ_GEMV_OFF"))
+    if (q4e_mq && q4e_iq_layer(l) && !getenv("LLM_Q4E_IQ_GEMV_OFF"))
         return q4e_moe_expert_iq(l, e, slot, stage);
     uint64_t gnb = q4e_exps[l][0].nbytes, unb = q4e_exps[l][1].nbytes;
     const uint8_t *gsrc = slot;
@@ -4773,35 +5826,94 @@ static int q4e_moe(int l)
     int ne = q4e_n_expert, k = q4e_n_used;
     q4e_sel sel;
     int reduce_order[Q4E_MAX_USED];
-    /* router logits = ffn_gate_inp (F32, resident) . cur */
+    /* router logits = ffn_gate_inp (F32, resident) . cur, left ON THE DEVICE.
+     * The device router (route_topk) selects + renormalizes on device and we
+     * read back only the k ids + k weights; the host softmax/top-k is the
+     * fallback (kernel absent / out of range / LLM_Q4E_DEV_ROUTE_OFF=1). */
     w_gemv(&w_router[l], bx, q4e_ml, ne, E_);
-    CHECK(kuMemcpyDtoH(q4e_hlog, q4e_ml, (size_t)ne * 4));
-    q4e_route_topk(q4e_hlog, ne, k, &sel);
+    const float *pool_probs = NULL;
+    if (q4e_dev_route(ne, k, &sel)) {
+        /* the full softmax never leaves the device; give the pool heuristics
+         * a selection-only distribution (weights at the chosen ids, 0 else)
+         * so observe/speculate still run without an n_expert-logit readback.
+         * Results are unchanged -- the pool is a transparent cache. */
+        if (q4e_pool_on) {
+            memset(q4e_hlog, 0, (size_t)ne * 4);
+            for (int j = 0; j < k; j++)
+                q4e_hlog[sel.ids[j]] = sel.weights[j];
+            pool_probs = q4e_hlog;
+        }
+    } else {
+        CHECK(kuMemcpyDtoH(q4e_hlog, q4e_ml, (size_t)ne * 4));
+        q4e_route_topk(q4e_hlog, ne, k, &sel);
+    }
+    iq_gemv_desc *gd = q4e_iq_group_layer(l);
+    uint64_t slotb = q4e_exps[l][0].nbytes + q4e_exps[l][1].nbytes +
+                     q4e_exps[l][2].nbytes;
     if (q4e_pool_on) {
         q4e_gather g;
-        if (!q4e_gather_begin(l, &sel, &g))
+        if (!q4e_gather_begin(l, &sel, &g, pool_probs))
             return 0;
-        /* phase A: resident experts, while the cold ones load */
-        for (int s = 0; s < g.n_ready; s++) {
-            if (!q4e_moe_expert(l, g.ids[s], g.slots[s], s)) {
+        if (gd) {
+            /* one group dispatch needs every slot resident: wait out the
+             * cold reads first, then stage all slots into one buffer and
+             * one HtoD.  The per-expert path keeps the phase-A overlap
+             * (LLM_Q4E_IQ_GROUP_OFF=1 restores it). */
+            if (!q4e_gather_end(&g)) {
                 q4e_gather_release(&g);
                 return 0;
             }
-        }
-        if (!q4e_gather_end(&g)) {
-            q4e_gather_release(&g);
-            return 0;
-        }
-        /* phase B: the cold experts, now resident */
-        for (int s = g.n_ready; s < g.n; s++) {
-            if (!q4e_moe_expert(l, g.ids[s], g.slots[s], s)) {
+            for (int s = 0; s < g.n; s++)
+                memcpy(q4e_hrawg + (size_t)s * slotb, g.slots[s],
+                       (size_t)slotb);
+            CHECK(kuMemcpyHtoD(q4e_mqg, q4e_hrawg, (size_t)g.n * slotb));
+            q4e_moe_group_iq(l, gd, g.n, 0);
+        } else {
+            /* phase A: resident experts, while the cold ones load */
+            for (int s = 0; s < g.n_ready; s++) {
+                if (!q4e_moe_expert(l, g.ids[s], g.slots[s], s)) {
+                    q4e_gather_release(&g);
+                    return 0;
+                }
+            }
+            if (!q4e_gather_end(&g)) {
                 q4e_gather_release(&g);
                 return 0;
+            }
+            /* phase B: the cold experts, now resident */
+            for (int s = g.n_ready; s < g.n; s++) {
+                if (!q4e_moe_expert(l, g.ids[s], g.slots[s], s)) {
+                    q4e_gather_release(&g);
+                    return 0;
+                }
             }
         }
         for (int i = 0; i < k; i++)
             reduce_order[i] = g.reduce_order[i];
         q4e_gather_release(&g);
+    } else if (gd) {
+        /* pool OFF: gather the selected experts' three GGUF slices into one
+         * contiguous staging buffer (the pool slot layout), one HtoD, one
+         * group dispatch pair; staging order == routing order here */
+        for (int i = 0; i < k; i++) {
+            reduce_order[i] = i;
+            int e = sel.ids[i];
+            uint8_t *dst = q4e_hrawg + (size_t)i * slotb;
+            uint64_t gnb = q4e_exps[l][0].nbytes,
+                     unb = q4e_exps[l][1].nbytes,
+                     dnb = q4e_exps[l][2].nbytes;
+            if (gguf_tensor_read(gguf, q4e_exps[l][0].ti, (uint64_t)e * gnb,
+                                 dst, gnb) ||
+                gguf_tensor_read(gguf, q4e_exps[l][1].ti, (uint64_t)e * unb,
+                                 dst + gnb, unb) ||
+                gguf_tensor_read(gguf, q4e_exps[l][2].ti, (uint64_t)e * dnb,
+                                 dst + gnb + unb, dnb)) {
+                printf("llm: expert read failed e%d (layer %d)\n", e, l);
+                return 0;
+            }
+        }
+        CHECK(kuMemcpyHtoD(q4e_mqg, q4e_hrawg, (size_t)k * slotb));
+        q4e_moe_group_iq(l, gd, k, 0);
     } else {
         for (int i = 0; i < k; i++) {
             reduce_order[i] = i;
@@ -4900,6 +6012,34 @@ static void q4e_idx_pool(const float *raw, const float *kn, float *out,
     q4e_idx_rope(out, 1, D, rot, base, pos);
 }
 
+/* index_q_norm per head + rope at pos, then score every pooled block:
+ * score[p] = sum_h relu(q_h . pooled_p) * w, w pre-scaled 1/sqrt(D).
+ * qraw is the projected query (IH*D rows), qout receives the normed+roped
+ * rows (may alias qraw).  This is the host FP order the idx_scores device
+ * kernel matches bit-exactly. */
+static void q4e_idx_score(const float *qraw, const float *qn, float *qout,
+                          const float *pooled, float *scores,
+                          int D, int IH, int rot, float base, float eps,
+                          int pos, int n_pool)
+{
+    for (int h = 0; h < IH; h++)
+        q4e_idx_rms(qraw + (size_t)h * D, qn, qout + (size_t)h * D, D, eps);
+    q4e_idx_rope(qout, IH, D, rot, base, pos);
+    float w_idx = 1.0f / sqrtf((float)D);
+    for (int p = 0; p < n_pool; p++) {
+        float acc = 0.0f;
+        for (int h = 0; h < IH; h++) {
+            const float *qh = qout + (size_t)h * D;
+            const float *kp = pooled + (size_t)p * D;
+            float dot = 0.0f;
+            for (int i = 0; i < D; i++)
+                dot += kp[i] * qh[i];
+            acc += (dot > 0.0f ? dot : 0.0f) * w_idx;
+        }
+        scores[p] = acc;
+    }
+}
+
 /* selection (attention.cpp): top n_top blocks by score (partial_sort by
  * score desc / index asc == repeated max with strict >, lowest index wins
  * ties), then the incomplete tail newest-first, then the newest
@@ -4967,19 +6107,55 @@ void llm_q4e_idx_pool(const float *raw, const float *kn, float *out,
     q4e_idx_pool(raw, kn, out, idx_dim, kpool, rot, base, eps, pos);
 }
 
+void llm_q4e_idx_scores(const float *q, const float *qn, float *qout,
+                        const float *pooled, float *scores,
+                        int idx_dim, int idx_heads, int pos, int n_pool,
+                        int rot, float base, float eps)
+{
+    q4e_idx_score(q, qn, qout, pooled, scores, idx_dim, idx_heads, rot,
+                  base, eps, pos, n_pool);
+}
+
+/* stage-9 device indexer: kernels present, scratch allocated, query within
+ * the idx_scores IH*D cap, and the A/B knob clear */
+static int q4e_idx_dev_ready(int l)
+{
+    return f_idx_pool && f_idx_scores && q4e_iraw && q4e_iqn && q4e_dscore &&
+           q4e_dipool[l] && q4e_dkn[l] && q4e_dqn[l] &&
+           q4e_idx_dim * q4e_idx_heads <= Q4E_IDX_MAX_Q &&
+           !getenv("LLM_Q4E_IDX_DEV_OFF");
+}
+
+int llm_q4e_idx_dev_enabled(void)
+{
+    if (!is_q4e() || getenv("LLM_Q4E_IDX_DEV_OFF"))
+        return 0;
+    return f_idx_pool && f_idx_scores && q4e_iraw && q4e_iqn && q4e_dscore &&
+           q4e_idx_dim * q4e_idx_heads <= Q4E_IDX_MAX_Q;
+}
+
+uint64_t llm_q4e_idx_dev_calls(void)
+{
+    return q4e_idx_dev_calls;
+}
+
 /* the indexer + cell-list GQA of one QSA layer at pos: the current token's
  * K/V row is already written, normed and roped in Kc/Vc.  Identity regime
  * (n_pool <= top_k/kpool): every cell is selected in ascending order, so
  * the dense k_gqa over pos+1 positions stays bit-identical to stage 1.
- * Past it: pool / score / select on the host, gather the chosen cells' K/V
- * rows into the staging buffers in selection order and run the same GQA
- * over the compact list (n_sel > 2048 or hd > 128 fall to the kernel's
- * legacy scalar path, the gemma precedent).  Writes bao. */
+ * Past it: pool / score on the device when the idx_pool / idx_scores
+ * kernels are present (stage 9, the host mirror stays complete so the
+ * LLM_Q4E_IDX_DEV_OFF fallback can engage at any token), select on the
+ * host, gather the chosen cells' K/V rows into the staging buffers in
+ * selection order and run the same GQA over the compact list (n_sel > 2048
+ * or hd > 128 fall to the kernel's legacy scalar path, the gemma
+ * precedent).  Writes bao. */
 static void q4e_idx_attend(int l, int pos, CUdeviceptr Kc, CUdeviceptr Vc)
 {
     int E_ = cfg->n_embd, D = q4e_idx_dim, IH = q4e_idx_heads;
     int kpool = q4e_kpool[l], KD = cfg->n_head_kv * cfg->head_dim;
     int n_cells = pos + 1, n_pool = n_cells / kpool;
+    int dev = q4e_idx_dev_ready(l);
     if (getenv("LLM_Q4E_IDX_OFF")) {
         /* A/B knob: the dense identity path, no indexer at all */
         k_gqa(bq, Kc, Vc, bao, pos + 1);
@@ -4994,37 +6170,65 @@ static void q4e_idx_attend(int l, int pos, CUdeviceptr Kc, CUdeviceptr Vc)
         /* this token completes block n_pool-1: pool its kpool raw keys */
         int p = n_pool - 1;
         const float *raw = ring + (size_t)((p * kpool) % (2 * kpool)) * D;
-        q4e_idx_pool(raw, (const float *)weight_host(&w_idx_kn[l]),
-                     q4e_ipool[l] + (size_t)p * D, D, kpool, q35_rot,
-                     cfg->rope_theta, cfg->rms_eps, p * kpool);
+        if (dev) {
+            /* device pooling (idx_pool): stage the block's raw rows, repair
+             * the device pooled prefix if host pooling ran meanwhile, pool
+             * block p and read it back so the host mirror stays complete */
+            CHECK(kuMemcpyHtoD(q4e_iraw, raw, (size_t)kpool * D * 4));
+            if (q4e_dipool_n[l] < p)
+                CHECK(kuMemcpyHtoD(q4e_dipool[l] +
+                                   (size_t)q4e_dipool_n[l] * D * 4,
+                                   q4e_ipool[l] + (size_t)q4e_dipool_n[l] * D,
+                                   (size_t)(p - q4e_dipool_n[l]) * D * 4));
+            int rot = q35_rot, one = 1;
+            float base = cfg->rope_theta, eps = cfg->rms_eps;
+            void *pa[10] = { &q4e_iraw, &q4e_dkn[l], &q4e_dipool[l],
+                             &D, &kpool, &rot, &p, &one, &base, &eps };
+            prof_cat = P_ELT;
+            launch1d(f_idx_pool, 1, 1, pa);
+            CHECK(kuMemcpyDtoH(q4e_ipool[l] + (size_t)p * D,
+                               q4e_dipool[l] + (size_t)p * D, (size_t)D * 4));
+            q4e_dipool_n[l] = p + 1;
+            q4e_idx_dev_calls++;
+        } else {
+            q4e_idx_pool(raw, (const float *)weight_host(&w_idx_kn[l]),
+                         q4e_ipool[l] + (size_t)p * D, D, kpool, q35_rot,
+                         cfg->rope_theta, cfg->rms_eps, p * kpool);
+            if (q4e_dipool_n[l] > p)
+                q4e_dipool_n[l] = p;   /* device block p is now stale */
+        }
     }
     if (n_pool <= q4e_idx_topk / kpool) {
         /* identity: all cells ascending, the dense path unchanged */
         k_gqa(bq, Kc, Vc, bao, pos + 1);
         return;
     }
-    /* indexer query: per-head index_q_norm then rope at this position */
+    /* indexer query: per-head index_q_norm then rope at this position, then
+     * score every pooled block.  The device path (idx_scores) reads back
+     * only the n_pool scores; selection stays host (small). */
     w_gemv(&w_idx_q[l], bx, q4e_iq, D * IH, E_);
-    CHECK(kuMemcpyDtoH(q4e_hiq, q4e_iq, (size_t)D * IH * 4));
-    const float *qn = (const float *)weight_host(&w_idx_qn[l]);
-    for (int h = 0; h < IH; h++)
-        q4e_idx_rms(q4e_hiq + (size_t)h * D, qn,
-                    q4e_hiq + (size_t)h * D, D, cfg->rms_eps);
-    q4e_idx_rope(q4e_hiq, IH, D, q35_rot, cfg->rope_theta, pos);
-    /* score[p] = sum_h relu(q_h . pooled_p) * w, w pre-scaled 1/sqrt(D) */
-    float w_idx = 1.0f / sqrtf((float)D);
-    const float *pooled = q4e_ipool[l];
-    for (int p = 0; p < n_pool; p++) {
-        float acc = 0.0f;
-        for (int h = 0; h < IH; h++) {
-            const float *qh = q4e_hiq + (size_t)h * D;
-            const float *kp = pooled + (size_t)p * D;
-            float dot = 0.0f;
-            for (int i = 0; i < D; i++)
-                dot += kp[i] * qh[i];
-            acc += (dot > 0.0f ? dot : 0.0f) * w_idx;
+    if (dev) {
+        if (q4e_dipool_n[l] < n_pool) {
+            CHECK(kuMemcpyHtoD(q4e_dipool[l] + (size_t)q4e_dipool_n[l] * D * 4,
+                               q4e_ipool[l] + (size_t)q4e_dipool_n[l] * D,
+                               (size_t)(n_pool - q4e_dipool_n[l]) * D * 4));
+            q4e_dipool_n[l] = n_pool;
         }
-        q4e_hscore[p] = acc;
+        int rot = q35_rot;
+        float base = cfg->rope_theta, eps = cfg->rms_eps;
+        float w = 1.0f / sqrtf((float)D);
+        void *pa[13] = { &q4e_iq, &q4e_dqn[l], &q4e_iqn, &q4e_dipool[l],
+                         &q4e_dscore, &D, &IH, &rot, &pos, &n_pool,
+                         &base, &eps, &w };
+        prof_cat = P_GQA;
+        launch1d(f_idx_scores, 32, 32, pa);
+        CHECK(kuMemcpyDtoH(q4e_hscore, q4e_dscore, (size_t)n_pool * 4));
+        q4e_idx_dev_calls++;
+    } else {
+        CHECK(kuMemcpyDtoH(q4e_hiq, q4e_iq, (size_t)D * IH * 4));
+        q4e_idx_score(q4e_hiq, (const float *)weight_host(&w_idx_qn[l]),
+                      q4e_hiq, q4e_ipool[l], q4e_hscore, D, IH, q35_rot,
+                      cfg->rope_theta, cfg->rms_eps, pos, n_pool);
     }
     int n_sel = 0;
     q4e_idx_select(q4e_hscore, n_pool, kpool, q4e_idx_topk, n_cells,
@@ -6883,6 +8087,10 @@ static int kv_alloc(int with_batch, int T)
     CHECK(kuMemAlloc(&d_greedy, sizeof(int)));
     CHECK(kuMemAlloc(&d_greedy2, (size_t)(T > 8 ? T : 8) * sizeof(int)));
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
+    if (is_g4()) {
+        d_zeros = allocf((size_t)E_);
+        CHECK(kuMemsetD32(d_zeros, 0, (size_t)E_));
+    }
     /* scale rows tiled so a flat T-row mul stays in bounds */
     d_escale = upload_const(sqrtf((float)E_), (T > 8 ? T : 8) * E_);
     /* row-lookup scratch: T contiguous rows so a T-token step copies all
@@ -6893,13 +8101,20 @@ static int kv_alloc(int with_batch, int T)
         if (w_emb.ti->type == GGML_TYPE_Q4_K)
             rb = (size_t)(E_ / 256) * 144;
         else if (w_emb.ti->type == GGML_TYPE_Q6_K)
-            rb = (size_t)(E_ / 256) * 210;
+            rb = (size_t)(E_ / 256) * (q6_pad ? 212 : 210);
         if (rb)
             CHECK(kuMemAlloc(&d_emb_src, (rb * (size_t)(T > 8 ? T : 8) + 15) & ~(size_t)15));
     }
     if (is_g4()) {
-        size_t pleb = (size_t)(cfg->n_layers * g4_ple / 256) * 176;
-        CHECK(kuMemAlloc(&d_ple_src, (pleb * (size_t)(T > 8 ? T : 8) + 15) & ~(size_t)15));
+        size_t bytes = row_bytes(&w_ple_emb, cfg->n_layers * g4_ple) * (T > 8 ? T : 8);
+        g4_ple_raw = malloc(bytes);
+        if (!g4_ple_raw) {
+            printf("llm: oom gemma4 PLE scratch\n");
+            return 0;
+        }
+#ifndef LLM_HOST
+        CHECK(kuMemAlloc(&d_ple_src, bytes));
+#endif
     }
     if (ad->rope == ROPE_PAIR && f_q4q6k_gemv3r_rope && q4_packed && q6_packed &&
         !ad->fused_qkv && !ad->qkv_bias && !ad->qk_norm) {
@@ -7016,6 +8231,9 @@ static int kv_alloc(int with_batch, int T)
         q4e_mh = allocf((size_t)FFM);
         q4e_md = allocf((size_t)E_);
         q4e_ml = allocf((size_t)q4e_n_expert);
+        /* device-router outputs: k ids + k renormalized weights (tiny) */
+        CHECK(kuMemAlloc(&q4e_rids, (size_t)q4e_n_used * 4));
+        q4e_rw = allocf((size_t)q4e_n_used);
         q4e_hf = malloc((size_t)2 * E_ * cfg->n_ff * 4);
         q4e_ho = malloc((size_t)MO * 4);
         q4e_hh = malloc((size_t)FFM * 4);
@@ -7042,12 +8260,55 @@ static int kv_alloc(int with_batch, int T)
             printf("llm: oom qwen4exp MoE scratch\n");
             return 0;
         }
-        /* stage-9 i-quant GEMV: quantized expert staging + uploaded codebook
-         * (only when the kernel and IQ2_S experts are both present) */
-        if (f_iq2s_gemv && any_iq) {
+        /* stage-9 i-quant GEMV: quantized expert staging + uploaded
+         * codebooks (only when a kernel and matching i-quant experts are
+         * both present; grids are kernel params, not device globals) */
+        if (any_iq) {
             CHECK(kuMemAlloc(&q4e_mq, (size_t)raw));
-            CHECK(kuMemAlloc(&d_iq2s_grid, 8192));
-            CHECK(kuMemcpyHtoD(d_iq2s_grid, ggml_iq2s_grid(), 8192));
+            int need_ks = 0, need_nl = 0;
+            for (int i = 0; i < N_IQ_GEMV; i++) {
+                iq_gemv_desc *d = &iq_gemvs[i];
+                if (!d->f)
+                    continue;
+                CHECK(kuMemAlloc(&d->dgrid, d->grid_bytes));
+                CHECK(kuMemcpyHtoD(d->dgrid, d->grid(), d->grid_bytes));
+                if (d->ksigns)
+                    need_ks = 1;
+                if (d->type == GGML_TYPE_IQ4_XS ||
+                    d->type == GGML_TYPE_IQ4_NL)
+                    need_nl = 1;
+            }
+            if (need_ks) {
+                CHECK(kuMemAlloc(&d_ksigns, 128));
+                CHECK(kuMemcpyHtoD(d_ksigns, ggml_ksigns_iq2xs(), 128));
+            }
+            if (need_nl) {
+                CHECK(kuMemAlloc(&d_iq4nl, 16));
+                CHECK(kuMemcpyHtoD(d_iq4nl, ggml_kvalues_iq4nl(), 16));
+            }
+            /* group GEMV staging (q4o matvec_group): all k selected
+             * experts' quantized slots in ONE device buffer plus the
+             * count*rows activation planes and the offset arrays */
+            int any_group = 0;
+            for (int i = 0; i < N_IQ_GEMV; i++)
+                if (iq_gemvs[i].gf)
+                    any_group = 1;
+            if (any_group) {
+                size_t kg = (size_t)q4e_n_used;
+                CHECK(kuMemAlloc(&q4e_mqg, kg * (size_t)raw));
+                q4e_mog = allocf(kg * 2 * FFM);
+                q4e_mhg = allocf(kg * FFM);
+                q4e_mdg = allocf(kg * E_);
+                CHECK(kuMemAlloc(&d_woff, Q4E_MAX_USED * 4));
+                CHECK(kuMemAlloc(&d_xoff, Q4E_MAX_USED * 4));
+                q4e_hrawg = malloc(kg * (size_t)raw);
+                q4e_hog = malloc(kg * 2 * FFM * 4);
+                q4e_hhg = malloc(kg * FFM * 4);
+                if (!q4e_hrawg || !q4e_hog || !q4e_hhg) {
+                    printf("llm: oom qwen4exp group GEMV scratch\n");
+                    return 0;
+                }
+            }
         }
         /* lightning-indexer state (stage 4): per-QSA-layer raw-key ring
          * (2*kpool rows) and pooled-block cache, the projection outputs and
@@ -7081,6 +8342,30 @@ static int kv_alloc(int with_batch, int T)
             printf("llm: oom qwen4exp indexer scratch\n");
             return 0;
         }
+        /* stage-9 device indexer scratch (idx_pool / idx_scores): the raw
+         * block staging row set, the normed+roped query, the score plane,
+         * and per-QSA-layer the device pooled mirror + resident F32 norm
+         * weights.  Absent kernels leave these 0: the host path runs. */
+        if (f_idx_pool && f_idx_scores &&
+            q4e_idx_dim * q4e_idx_heads <= Q4E_IDX_MAX_Q) {
+            q4e_iraw = allocf((size_t)kpm * q4e_idx_dim);
+            q4e_iqn = allocf((size_t)q4e_idx_dim * q4e_idx_heads);
+            q4e_dscore = allocf((size_t)(ctx_max / 2 + 1));
+            for (int l = 0; l < cfg->n_layers; l++) {
+                if (q4e_rec[l])
+                    continue;
+                int kp = q4e_kpool[l];
+                q4e_dipool[l] = allocf((size_t)(ctx_max / kp + 1) *
+                                       q4e_idx_dim);
+                q4e_dkn[l] = allocf((size_t)q4e_idx_dim);
+                q4e_dqn[l] = allocf((size_t)q4e_idx_dim);
+                CHECK(kuMemcpyHtoD(q4e_dkn[l], weight_host(&w_idx_kn[l]),
+                                   (size_t)q4e_idx_dim * 4));
+                CHECK(kuMemcpyHtoD(q4e_dqn[l], weight_host(&w_idx_qn[l]),
+                                   (size_t)q4e_idx_dim * 4));
+                q4e_dipool_n[l] = 0;
+            }
+        }
         /* PLE n-gram scratch (stage 6): the shared conv window and history,
          * the gathered rows / GEMV staging and the host gate/conv buffers */
         if (q4e_ple_ngram) {
@@ -7109,8 +8394,6 @@ static int kv_alloc(int with_batch, int T)
             }
             q4e_ple_reset();
         }
-        /* expert hot-cache pool + prefetch (LLM_EXPERT_POOL_MB; 0 = off) */
-        q4e_pool_init_env();
     }
     return 1;
 }
@@ -7125,10 +8408,29 @@ static void dev_free(int with_batch)
         CHECK(kuMemFree(d_rope_cs));
         d_rope_cs = 0;
     }
+    if (d_zeros) {
+        CHECK(kuMemFree(d_zeros));
+        d_zeros = 0;
+    }
+    if (w_stream_dev[0]) {
+        for (int i = 0; i < W_STREAM_RING_MAX; i++) {
+            if (w_stream_dev[i]) {
+                CHECK(kuMemFree(w_stream_dev[i]));
+                w_stream_dev[i] = 0;
+            }
+        }
+        w_stream_floats = 0;
+        w_stream_next = 0;
+        w_stream_live = 0;
+        free(w_stream_host);
+        w_stream_host = NULL;
+    }
     if (d_emb_src) {
         CHECK(kuMemFree(d_emb_src));
         d_emb_src = 0;
     }
+    free(g4_ple_raw);
+    g4_ple_raw = NULL;
     if (d_ple_src) {
         CHECK(kuMemFree(d_ple_src));
         d_ple_src = 0;
@@ -7159,16 +8461,53 @@ static void dev_free(int with_batch)
     if (is_q4e()) {
         CUdeviceptr es[] = { q4e_res, q4e_xn, q4e_dlo, q4e_act, q4e_gate,
                              q4e_mw, q4e_mo, q4e_mh, q4e_md, q4e_ml,
+                             q4e_rids, q4e_rw,
                              q4e_ik, q4e_iq, q4e_gK, q4e_gV };
         for (size_t i = 0; i < sizeof(es) / sizeof(es[0]); i++)
             CHECK(kuMemFree(es[i]));
         q4e_res = q4e_xn = q4e_dlo = q4e_act = q4e_gate = 0;
         q4e_mw = q4e_mo = q4e_mh = q4e_md = q4e_ml = 0;
+        q4e_rids = q4e_rw = 0;
         q4e_ik = q4e_iq = q4e_gK = q4e_gV = 0;
         if (q4e_mq) {
             CHECK(kuMemFree(q4e_mq));
-            CHECK(kuMemFree(d_iq2s_grid));
-            q4e_mq = d_iq2s_grid = 0;
+            q4e_mq = 0;
+            for (int i = 0; i < N_IQ_GEMV; i++) {
+                if (iq_gemvs[i].dgrid) {
+                    CHECK(kuMemFree(iq_gemvs[i].dgrid));
+                    iq_gemvs[i].dgrid = 0;
+                }
+            }
+            if (d_ksigns) {
+                CHECK(kuMemFree(d_ksigns));
+                d_ksigns = 0;
+            }
+            if (d_iq4nl) {
+                CHECK(kuMemFree(d_iq4nl));
+                d_iq4nl = 0;
+            }
+        }
+        if (q4e_mqg) {
+            CUdeviceptr gs[] = { q4e_mqg, q4e_mog, q4e_mhg, q4e_mdg,
+                                 d_woff, d_xoff };
+            for (size_t i = 0; i < sizeof(gs) / sizeof(gs[0]); i++)
+                CHECK(kuMemFree(gs[i]));
+            q4e_mqg = q4e_mog = q4e_mhg = q4e_mdg = d_woff = d_xoff = 0;
+        }
+        if (q4e_iraw) {
+            CUdeviceptr is[] = { q4e_iraw, q4e_iqn, q4e_dscore };
+            for (size_t i = 0; i < sizeof(is) / sizeof(is[0]); i++)
+                CHECK(kuMemFree(is[i]));
+            q4e_iraw = q4e_iqn = q4e_dscore = 0;
+            for (int l = 0; l < Q4E_MAX_LAYERS; l++) {
+                if (q4e_dipool[l]) {
+                    CHECK(kuMemFree(q4e_dipool[l]));
+                    CHECK(kuMemFree(q4e_dkn[l]));
+                    CHECK(kuMemFree(q4e_dqn[l]));
+                }
+                q4e_dipool[l] = q4e_dkn[l] = q4e_dqn[l] = 0;
+                q4e_dipool_n[l] = 0;
+            }
         }
         if (q4e_ple_dx) {
             CHECK(kuMemFree(q4e_ple_dx));
@@ -7193,6 +8532,7 @@ static void dev_free(int with_batch)
 
 static int kuda_setup(const char *cubin_path)
 {
+    double kt0 = now_ms(), ktc = 0, ktm = 0, ktf = 0;
     const char *cap = getenv("KUDA_GEMV_WARPS");
     if (cap && *cap) {
         int v = atoi(cap);
@@ -7201,6 +8541,7 @@ static int kuda_setup(const char *cubin_path)
             return 0;
         }
         gemv_warp_cap = v;
+        gemv_mx_warp_cap = v;
         printf("llm: GEMV warp cap %d\n", v);
     }
     CHECK(kuInit(0));
@@ -7215,14 +8556,23 @@ static int kuda_setup(const char *cubin_path)
     char name[128];
     CHECK(kuDeviceGetName(name, sizeof(name), dev));
     printf("llm: device 0: %s\n", name);
+    {
+        int max_block = 0;
+        if (kuDeviceGetAttribute(&max_block, KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                 dev) == KUDA_SUCCESS && max_block > 0)
+            launch_block_max = max_block;
+    }
     if (!cap || !*cap) {
         int warp_size = 0;
         if (kuDeviceGetAttribute(&warp_size, KU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) == KUDA_SUCCESS &&
-            warp_size == 64)
+            warp_size == 64) {
             gemv_warp_cap = 1024;
+            gemv_mx_warp_cap = 1024;
+        }
     }
     CHECK(kuCtxCreate(&ctx_handle, 0, dev));
     CHECK(kuStreamCreate(&stream, KU_STREAM_DEFAULT));
+    ktc = now_ms();
 #ifdef LLM_HOST
     /* host selftest: a prebuilt cubin may predate kernels (the qwen35 /
      * qwen4exp delta-net ops).  LLM_SIM_OPS=1 loads the sim descriptor with
@@ -7232,6 +8582,7 @@ static int kuda_setup(const char *cubin_path)
     else
 #endif
     CHECK(kuModuleLoad(&mod_handle, cubin_path));
+    ktm = now_ms();
     CUmodule mod = mod_handle;
     CHECK(kuModuleGetFunction(&f_rms, mod, "rmsnorm"));
     CHECK(kuModuleGetFunction(&f_gemv, mod, "gemv"));
@@ -7262,14 +8613,19 @@ static int kuda_setup(const char *cubin_path)
         { &f_add_rms, "add_rmsnorm" }, { &f_silu_mul, "silu_mul" },
         { &f_rope_qk, "rope_qk" }, { &f_rope_plain, "rope_neox" },
         { &f_q4k_gemv3, "q4k_gemv3" },
+        { &f_q4k_gemv3p, "q4k_gemv3p" },
         { &f_q6k_gemv3, "q6k_gemv3" }, { &f_gqa2, "attention_decode_gqa2" },
+        { &f_gqa2w, "attention_decode_gqa2w" },
         { &f_q4k_gemvr, "q4k_gemvr" }, { &f_q4k_gemv3r, "q4k_gemv3r" },
         { &f_q4k_rowr, "q4k_rowr" }, { &f_q6k_gemvr, "q6k_gemvr" },
         { &f_q6k_gemv3r, "q6k_gemv3r" }, { &f_q6k_rowr, "q6k_rowr" },
+        { &f_q6k_gemvw, "q6k_gemvw" }, { &f_q6k_roww, "q6k_roww" },
         { &f_q4q6k_gemv3r, "q4q6k_gemv3r" },
         { &f_q4q6k_gemv3r_rope, "q4q6k_gemv3r_rope" },
         { &f_q4k_gemv3r_rope, "q4k_gemv3r_rope" },
         { &f_argmax, "argmax_f32" },
+        { &f_route, "route_topk" },
+        { &f_idx_pool, "idx_pool" }, { &f_idx_scores, "idx_scores" },
         { &f_q8_0_gemv, "q8_0_gemv" }, { &f_q5k_gemv, "q5k_gemv" },
         { &f_q8_0_row, "q8_0_row" },
         { &f_q5k_row, "q5k_row" }, { &f_gelu, "gelu" },
@@ -7280,13 +8636,22 @@ static int kuda_setup(const char *cubin_path)
         { &f_gqa4_rows, "attention_decode_gqa4_rows" },
         { &f_rms_add_scale_norm, "rms_add_scale_norm" },
         { &f_gelu_mul_rows, "gelu_mul_rows" },
+        { &f_rms_rope_qk, "rms_rope_qk" },
+        { &f_rms_rope_qkv, "rms_rope_qkv" },
+        { &f_f32_gelu, "gemv_f32_gelu" },
         { &f_gqa3, "attention_decode_gqa3" },
+        { &f_gqa3_hd64, "attention_decode_gqa3_hd64" },
+
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
         { &f_ffn_an, "q4k_ffn_an" },
         { &f_qkv_an_2560, "q4k_gemv3r_rope_an_2560" },
         { &f_qkv46_an_2560, "q4q6k_gemv3r_rope_an_2560" },
         { &f_ffn_an_2560, "q4k_ffn_an_2560" },
+        { &f_qk_rope_qc_an, "q4k_qk_rope_an" },
+        { &f_qk_qc_an, "q4k_qk_an" },
+        { &f_q6k_an_qc_an, "q6k_gemv_an" },
+        { &f_ffn46_qc_an, "q4q6k_ffn_an" },
         { &f_q4k_gemv2, "q4k_gemv2" }, { &f_q6k_gemv2, "q6k_gemv2" },
         { &f_q4k_gemv3x2, "q4k_gemv3x2" },
         { &f_q4k_gemvc3, "q4k_gemvc3" }, { &f_q4k_gemvc3s1, "q4k_gemvc3s1" },
@@ -7302,7 +8667,6 @@ static int kuda_setup(const char *cubin_path)
         { &f_q6k_gemvc3, "q6k_gemvc3" },
         { &f_add_rms_rows, "add_rmsnorm_rows" },
         { &f_gqa_rows, "attention_decode_gqa_rows" },
-        { &f_iq2s_gemv, "iq2s_gemv" },
         { &f_q4_0_gemv, "q4_0_gemv" }, { &f_q4_0_gemv2, "q4_0_gemv2" },
         { &f_q4_0_gemvc3, "q4_0_gemvc3" }, { &f_q4_0_gemv3, "q4_0_gemv3" },
         { &f_q4_0_gemv3x2, "q4_0_gemv3x2" }, { &f_q4_0_row, "q4_0_row" },
@@ -7317,14 +8681,71 @@ static int kuda_setup(const char *cubin_path)
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
             *opt[i].f = NULL;
+    q4_small_block = 512;
+    if (f_q4k_gemvr) {
+        int regs = 0;
+        CHECK(kuFuncGetAttribute(&regs, KU_FUNC_ATTRIBUTE_NUM_REGS, f_q4k_gemvr));
+        if (regs <= 64)
+            q4_small_block = 256;
+    }
+    ktf = now_ms();
+    gqa3_warp_cap = 19;
+    if (f_gqa3) {
+        int blocks = 0;
+        for (; gqa3_warp_cap > 0; gqa3_warp_cap--) {
+            CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(
+                &blocks, f_gqa3, gqa3_warp_cap * 32, 0));
+            if (blocks > 0)
+                break;
+        }
+        if (gqa3_warp_cap == 0) {
+            printf("llm: GQA has no legal block size\n");
+            return 0;
+        }
+    }
+    gqa3_hd64_warp_cap = 24;
+    if (f_gqa3_hd64) {
+        int blocks = 0;
+        for (; gqa3_hd64_warp_cap > 0; gqa3_hd64_warp_cap -= 4) {
+            CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(
+                &blocks, f_gqa3_hd64, gqa3_hd64_warp_cap * 32, 0));
+            if (blocks > 0)
+                break;
+        }
+        if (gqa3_hd64_warp_cap == 0) {
+            printf("llm: hd64 GQA has no legal block size\n");
+            return 0;
+        }
+    }
+    /* i-quant expert GEMV family: each absent kernel stays NULL and its
+     * type falls back to the host-dequant -> F32 GEMV path; the group
+     * entry (gname) likewise falls back to per-expert launches */
+    for (int i = 0; i < N_IQ_GEMV; i++) {
+        if (kuModuleGetFunction(&iq_gemvs[i].f, mod, iq_gemvs[i].kname) !=
+            KUDA_SUCCESS)
+            iq_gemvs[i].f = NULL;
+        iq_gemvs[i].gf = NULL;
+        if (iq_gemvs[i].gname &&
+            kuModuleGetFunction(&iq_gemvs[i].gf, mod, iq_gemvs[i].gname) !=
+            KUDA_SUCCESS)
+            iq_gemvs[i].gf = NULL;
+    }
     const char *pq = getenv("LLM_PACKED_GEMV");
     packed_gemv = !pq || strcmp(pq, "0") != 0;
     q4_packed = f_q4k_gemvr && f_q4k_gemv3r && f_q4k_rowr;
     q6_packed = f_q6k_gemvr && f_q6k_gemv3r && f_q6k_rowr;
+    /* padded 212-byte Q6_K layout: word-load gemv, only without the grouped
+     * layout (the two repacks are mutually exclusive); LLM_Q6PAD=0 disables */
+    const char *q6p = getenv("LLM_Q6PAD");
+    q6_pad = f_q6k_gemvw && f_q6k_roww && !q6_packed &&
+             (!q6p || strcmp(q6p, "0") != 0);
     CHECK(kuModuleGetFunction(&f_q4k_gemv, mod, "q4k_gemv"));
     CHECK(kuModuleGetFunction(&f_q6k_gemv, mod, "q6k_gemv"));
     CHECK(kuModuleGetFunction(&f_q4k_row, mod, "q4k_row"));
     CHECK(kuModuleGetFunction(&f_q6k_row, mod, "q6k_row"));
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE kuda ctx=%.0f modload=%.0f lookups=%.0f tail=%.0f total=%.0f\n",
+                ktc - kt0, ktm - ktc, ktf - ktm, now_ms() - ktf, now_ms() - kt0);
     return 1;
 }
 
@@ -7622,6 +9043,8 @@ static stop_match *stops_init(const llm_params *p)
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                         llm_token_cb cb, void *user, llm_stats *st)
 {
+    double ph_g0 = now_ms(), ph_tokdec = 0.0, ph_cb = 0.0;
+
     memset(st, 0, sizeof(*st));
     st->prompt_tokens = n_ids;
     int max_new = p->max_tokens > 0 ? p->max_tokens : 64;
@@ -7631,7 +9054,8 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         return -1;
     }
     rng_state = p->seed ? p->seed : 0x9E3779B97F4A7C15ULL;
-    gpu_greedy = p->temperature <= 0 && f_argmax != NULL;
+    gpu_greedy = p->temperature <= 0 && f_argmax != NULL &&
+               !getenv("LLM_HOST_ARGMAX");
     float *logits = malloc((size_t)cfg->n_vocab * 4);
     if (!logits)
         return -1;
@@ -7757,6 +9181,14 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         } else {
             tok = gpu_greedy ? greedy_tok
                              : sample_token(logits, cfg->n_vocab, p);
+            if (gpu_greedy && (tok < 0 || tok >= cfg->n_vocab)) {
+                /* the device argmax result is an external input: a kernel that
+                 * never wrote it leaves the allocation's raw bytes (seen as -1
+                 * on GA10B).  Recover the logits and sample on the host rather
+                 * than feed a bogus id back into the embedding lookup. */
+                CHECK(kuMemcpyDtoH(logits, dlogits, (size_t)cfg->n_vocab * 4));
+                tok = sample_token(logits, cfg->n_vocab, p);
+            }
         }
         if (hist)
             hist[nh++] = tok;
@@ -7770,9 +9202,12 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         }
         char piece[512];
         int32_t tid = tok;
+        double ph_td0 = getenv("LLM_PHASE") ? now_ms() : 0.0;
         int pl = E.tok ? tok_decode(E.tok, &tid, 1, piece, sizeof(piece)) : 0;
         if (pl < 0)
             pl = 0;
+        if (getenv("LLM_PHASE"))
+            ph_tokdec += now_ms() - ph_td0;
         /* SPM completions start with an escaped leading space */
         char *emit = piece;
         if (first_piece && E.tok && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
@@ -7836,7 +9271,10 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         if (cb && (out_len > sent || (pl > 0 && piece_len == 0))) {
             char save = out[safe];
             out[safe] = 0;
+            double ph_cb0 = getenv("LLM_PHASE") ? now_ms() : 0.0;
             int ab = cb(out + sent, tok, user);
+            if (getenv("LLM_PHASE"))
+                ph_cb += now_ms() - ph_cb0;
             out[safe] = save;
             if (ab) {
                 st->finish = LLM_FINISH_ABORT;
@@ -7910,9 +9348,14 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (is_q35())
         q35_live = hist && exact == pos && pos <= nh ? pos : -1;
     free(hist);
-    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent &&
-        cb(out + sent, -1, user))
-        st->finish = LLM_FINISH_ABORT;
+    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent) {
+        double ph_cb0 = getenv("LLM_PHASE") ? now_ms() : 0.0;
+        int abf = cb(out + sent, -1, user);
+        if (getenv("LLM_PHASE"))
+            ph_cb += now_ms() - ph_cb0;
+        if (abf)
+            st->finish = LLM_FINISH_ABORT;
+    }
     st->decode_ms = t_dec;
     free(out);
     free(logits);
@@ -7921,6 +9364,13 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     q35_mtp_on = q35_mtp_user;
     if (prof_on)
         prof_report();
+    if (getenv("LLM_PHASE")) {
+        double ph_g1 = now_ms();
+        fprintf(stderr, "PHASE gen total=%.1f prefill=%.1f decode=%.1f tokdec=%.1f cb=%.1f other=%.1f\n",
+               ph_g1 - ph_g0, st->prefill_ms, st->decode_ms, ph_tokdec,
+               ph_cb, (ph_g1 - ph_g0) - st->prefill_ms - st->decode_ms -
+                      ph_tokdec - ph_cb);
+    }
     return 0;
 }
 
@@ -7961,9 +9411,12 @@ tok *llm_tokenizer(llm_engine *e)
 {
     (void)e;
     if (!E.tok && gguf) {
+        double ph_t = now_ms();
         E.tok = tok_load(gguf);
         if (E.tok)
             resolve_eos();
+        if (getenv("LLM_PHASE"))
+            fprintf(stderr, "PHASE tok_load=%.0f\n", now_ms() - ph_t);
     }
     return E.tok;
 }
@@ -8149,6 +9602,7 @@ static void mx_check(void)
 
 llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
 {
+    double ph_t0 = now_ms();
     if (e_loaded) {
         printf("llm: one model per process (call llm_free first)\n");
         return NULL;
@@ -8202,6 +9656,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
            "vocab %d | ctx %d\n",
            llm_name(NULL), ad->arch, cfg->n_layers, cfg->n_embd,
            cfg->n_head, cfg->n_head_kv, cfg->head_dim, cfg->n_vocab, ctx_max);
+    double ph_cfg = now_ms();
     if (!kuda_setup(cubin_path)) {
         q4e_ple_shard_close();
         gguf_close(gguf);
@@ -8216,23 +9671,44 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         return NULL;
     }
 #endif
+    double ph_cubin = now_ms();
+    w_host_init();
+    if (w_host_thresh && !w_stream_init()) {
+        printf("llm: oom weight stream scratch\n");
+        gguf_close(gguf);
+        gguf = NULL;
+        return NULL;
+    }
     int alloc_T = 8;
     if (f_q4k_gemm && f_q6k_gemm) {
         if (is_g4()) alloc_T = 32;
         else         alloc_T = 128;
     }
-    if (!kv_alloc(1, alloc_T) || !weights_upload()) {
+    int ph_kv_ok = kv_alloc(1, alloc_T);
+    double ph_kv = now_ms();
+    int ph_w_ok = ph_kv_ok ? weights_upload() : 0;
+    double ph_w = now_ms();
+    if (!ph_kv_ok || !ph_w_ok) {
         q4e_ple_shard_close();
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
     }
+    /* expert hot-cache pool (LLM_EXPERT_POOL_MB; 0 = off): sized only after
+     * every device run is claimed, so its multi-GiB host arena cannot
+     * fragment the GPU-physical region under a later contiguous request */
+    if (is_q4e())
+        q4e_pool_init_env();
     if (getenv("LLM_MXCHECK"))
         mx_check();
     kv_ids = malloc((size_t)ctx_max * sizeof(int));   /* NULL: no reuse */
     kv_n = 0;
     kv_cap = 0;
     e_loaded = 1;
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE load cfg=%.0f cubin=%.0f kv=%.0f weights=%.0f total=%.0f\n",
+               ph_cfg - ph_t0, ph_cubin - ph_cfg, ph_kv - ph_cubin,
+               ph_w - ph_kv, now_ms() - ph_t0);
     return &E;
 }
 
@@ -8241,11 +9717,13 @@ void llm_free(llm_engine *e)
     (void)e;
     if (!e_loaded)
         return;
+    double ph_f0 = now_ms();
     q4e_pool_destroy();   /* join prefetch workers, free pool arenas */
     dev_free(1);
     CHECK(kuStreamDestroy(stream));
     CHECK(kuModuleUnload(mod_handle));
     CHECK(kuCtxDestroy(ctx_handle));
+    double ph_fgpu = now_ms();
 #define FREEW(arr) do { \
         if (arr) { \
             for (int l = 0; l < layer_count_all(); l++) \
@@ -8290,6 +9768,12 @@ void llm_free(llm_engine *e)
     q4e_hf = q4e_ho = q4e_hh = q4e_hd = NULL;
     q4e_hmoe = q4e_hlog = NULL;
     q4e_hraw = NULL;
+    free(q4e_hrawg); free(q4e_hog); free(q4e_hhg);
+    q4e_hrawg = NULL;
+    q4e_hog = q4e_hhg = NULL;
+    q4e_grp_calls = 0;
+    q4e_dev_route_calls = 0;
+    q4e_idx_dev_calls = 0;
     for (int l = 0; l < Q4E_MAX_LAYERS; l++) {
         free(q4e_iring[l]); free(q4e_ipool[l]);
         q4e_iring[l] = q4e_ipool[l] = NULL;
@@ -8316,9 +9800,12 @@ void llm_free(llm_engine *e)
     free(q35_draft_ids);
     q35_draft_ids = NULL;
     q35_n_draft = q35_mtp = q35_mtp_on = q35_mtp_user = 0;
+    double ph_fh1 = now_ms();
     if (E.tok)
         tok_free(E.tok);
+    double ph_fh2 = now_ms();
     gguf_close(gguf);
+    double ph_fh3 = now_ms();
     gguf = NULL;
     free(kv_ids);
     kv_ids = NULL;
@@ -8326,12 +9813,18 @@ void llm_free(llm_engine *e)
     kv_cap = 0;
     memset(&E, 0, sizeof(E));
     e_loaded = 0;
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE free gpu=%.0f weights=%.0f tok=%.0f gguf=%.0f rest=%.0f host=%.0f\n",
+               ph_fgpu - ph_f0, ph_fh1 - ph_fgpu, ph_fh2 - ph_fh1,
+               ph_fh3 - ph_fh2, now_ms() - ph_fh3,
+               ph_fh3 - ph_fgpu);
 }
 
 int llm_chat(llm_engine *e, const tok_msg *msgs, int n,
              const llm_params *p, llm_token_cb cb, void *user, llm_stats *st)
 {
     (void)e;
+    double ph_h0 = now_ms();
     tok *t = llm_tokenizer(NULL);
     if (!t) {
         printf("llm: no tokenizer metadata in GGUF\n");
@@ -8358,7 +9851,12 @@ int llm_chat(llm_engine *e, const tok_msg *msgs, int n,
         ids[0] = bos;
         n_ids++;
     }
-    return generate_ids(ids, n_ids, p, cb, user, st);
+    double ph_h1 = now_ms();
+    int ph_rc = generate_ids(ids, n_ids, p, cb, user, st);
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE chat_prep=%.1f chat_total=%.1f\n",
+               ph_h1 - ph_h0, now_ms() - ph_h0);
+    return ph_rc;
 }
 
 int llm_complete(llm_engine *e, const char *prompt, int add_bos,

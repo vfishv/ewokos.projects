@@ -27,9 +27,9 @@ extern "C" {
 
 #define KFE_MAX_VEC     16
 #define KFE_MAX_PARAMS  32
-#define KFE_MAX_ARGS    16
+#define KFE_MAX_ARGS    24
 #define KFE_MAX_FIELDS  32
-#define KFE_MAX_SYMS    256
+#define KFE_MAX_SYMS    2048
 #define KFE_MAX_GLOBALS 64
 
 /* ---- scalar base types --------------------------------------------------- */
@@ -148,6 +148,7 @@ struct kfe_stmt {
     kfe_expr   *init;
     int         is_array;
     int         array_len;
+    int         is_extern_shared; /* extern __shared__ T name[];             */
     int         sym;            /* assigned symbol slot                     */
 
     /* S_BLOCK */
@@ -178,6 +179,7 @@ struct kfe_symbol {
     int         is_param;
     int         is_array;   /* aggregate stored in frame; value is pointer  */
     int         array_dim1; /* 2D array inner extent (flattened); 0 = 1D    */
+    int         is_extern_shared; /* dynamic shared memory (extern __shared__) */
     int         param_index;
     int         hidden;     /* name closed by scope_leave; slot stays live  */
 };
@@ -198,6 +200,11 @@ struct kfe_function {
     int         reqd_wg[3];      /* 0 when unspecified; __launch_bounds__    */
     int         has_reqd_wg;
     int         rows_per_group;  /* "// q8b_rows_per_group N" pragma, 0=none */
+    char        rows_param[32];  /* optional row-count param name in the
+                                  * pragma; codegen flags it KMETA_PARAM_ROWS */
+    int         grid_stride;     /* "// v3d_grid_stride" pragma: launcher may
+                                  * collapse the dispatch grid (kernel loops
+                                  * over its output with a gridDim stride)   */
     int         start_line;      /* first token line (pragma association)    */
 };
 
@@ -208,9 +215,17 @@ typedef struct kfe_global {
     void       *data;       /* owned storage                                */
     int         size;
     int         is_array;
+    int         is_extern_shared; /* file-scope extern __shared__ T name[]; */
 } kfe_global;
 
 /* ---- program (translation unit) ----------------------------------------- */
+/* A __global__ declaration the frontend could not parse.  Coverage accounting
+ * needs the kernel name, not just a line number in a warning string. */
+typedef struct kfe_dropped {
+    char *name;
+    char *reason;
+} kfe_dropped;
+
 struct kfe_program {
     kfe_function **funcs;
     int            nfuncs;
@@ -220,6 +235,8 @@ struct kfe_program {
     int            nglobals;
     /* constant expressions folded at parse time are baked into the AST */
     char          *warnings;   /* skipped out-of-subset declarations, or NULL */
+    kfe_dropped   *dropped;    /* __global__ declarations lost in the frontend */
+    int            ndropped;
 };
 
 /* ---- value model (interpreter temporaries) ------------------------------ */

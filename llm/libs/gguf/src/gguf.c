@@ -1,6 +1,24 @@
 #include <gguf.h>
+#include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* Measured disk traffic: every tensor byte the engine pulls from the model
+ * file goes through gguf_tensor_read, so this is the disk-bandwidth source
+ * for the performance report (not an estimate from tensor sizes). */
+static unsigned long long gguf_read_bytes_n;
+static unsigned long long gguf_read_ns_n;
+
+unsigned long long gguf_read_bytes(void) { return gguf_read_bytes_n; }
+unsigned long long gguf_read_ns(void) { return gguf_read_ns_n; }
+
+void gguf_read_account(unsigned long long bytes, unsigned long long ns)
+{
+	__atomic_add_fetch(&gguf_read_bytes_n, bytes, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&gguf_read_ns_n, ns, __ATOMIC_RELAXED);
+}
 
 /* GGUF is little-endian on disk; host and all EwokOS targets are LE, so
  * scalar fields are read directly without byte swapping. */
@@ -80,13 +98,29 @@ uint32_t ggml_block_size(uint32_t type)
  * with bulk reads instead. */
 #define GGUF_META_WINDOW (1u << 20)
 
+typedef struct gguf_strblk {
+	struct gguf_strblk *next;
+	size_t cap, used;
+	char data[];
+} gguf_strblk;
+
 typedef struct {
 	FILE *fp;
 	uint8_t *buf;
 	size_t len;
 	size_t pos;
 	uint64_t base;   /* file offset of buf[0] */
+	gguf_strblk *str_arena;
 } gguf_src;
+
+static void str_arena_free(gguf_strblk *b)
+{
+	while (b) {
+		gguf_strblk *n = b->next;
+		free(b);
+		b = n;
+	}
+}
 
 static int src_fill(gguf_src *s)
 {
@@ -144,30 +178,32 @@ static char *rd_str(gguf_src *fp)
 	uint64_t len;
 	if (!rd_u64(fp, &len) || len > GGUF_MAX_STR)
 		return NULL;
-	char *s = malloc((size_t)len + 1);
-	if (!s)
-		return NULL;
-	if (len && !rd(fp, s, len)) {
-		free(s);
-		return NULL;
+	size_t need = (size_t)len + 1;
+	gguf_strblk *b = fp->str_arena;
+	if (!b || b->used + need > b->cap) {
+		size_t cap = 1u << 20;
+		if (need > cap)
+			cap = need;
+		b = malloc(sizeof(*b) + cap);
+		if (!b)
+			return NULL;
+		b->next = fp->str_arena;
+		b->cap = cap;
+		b->used = 0;
+		fp->str_arena = b;
 	}
+	char *s = b->data + b->used;
+	b->used += need;
+	if (len && !rd(fp, s, len))
+		return NULL;
 	s[len] = 0;
 	return s;
 }
 
 static void kv_free(gguf_kv *kv)
 {
-	free(kv->key);
-	if (kv->type == GGUF_TYPE_STRING) {
-		free(kv->v.str);
-	} else if (kv->type == GGUF_TYPE_ARRAY) {
-		if (kv->v.arr.elem_type == GGUF_TYPE_STRING) {
-			char **sa = (char **)kv->v.arr.data;
-			for (uint64_t i = 0; i < kv->v.arr.count; i++)
-				free(sa[i]);
-		}
+	if (kv->type == GGUF_TYPE_ARRAY)
 		free(kv->v.arr.data);
-	}
 }
 
 static int rd_arr(gguf_src *fp, gguf_kv *kv)
@@ -255,19 +291,25 @@ gguf_context *gguf_open(const char *path)
 		if (rd_kv(&src, &ctx->kv[i]))
 			goto fail;
 	}
+	uint64_t max_end = 0;
 	for (uint64_t i = 0; i < ctx->n_tensors; i++) {
 		gguf_tensor_info *ti = &ctx->tensors[i];
 		ti->name = rd_str(&src);
 		if (!ti->name || !rd_u32(&src, &ti->n_dims) || ti->n_dims == 0 || ti->n_dims > 4)
 			goto fail;
+		uint64_t ne = 1;
 		for (uint32_t d = 0; d < ti->n_dims; d++) {
 			if (!rd_u64(&src, &ti->dims[d]) || ti->dims[d] == 0)
 				goto fail;
+			ne *= ti->dims[d];
 		}
 		if (!rd_u32(&src, &ti->type) || !rd_u64(&src, &ti->offset))
 			goto fail;
 		if (ggml_type_size(ti->type) == 0)
 			goto fail;
+		uint64_t nb = ne / ggml_block_size(ti->type) * ggml_type_size(ti->type);
+		if (ti->offset + nb > max_end)
+			max_end = ti->offset + nb;
 	}
 
 	ctx->alignment = 32;
@@ -280,15 +322,20 @@ gguf_context *gguf_open(const char *path)
 	ctx->data_offset = (pos + ctx->alignment - 1) & ~(uint64_t)(ctx->alignment - 1);
 	free(src.buf);
 	src.buf = NULL;
-	if (fseeko(fp, 0, SEEK_END))
-		goto fail;
-	ctx->file_size = (uint64_t)ftello(fp);
+	/* EwokOS nfsfsd: lseek(SEEK_END)/fstat return the cached inode size, which is
+	 * 0 for a freshly written file. Derive the data extent from the tensor table
+	 * instead (data_offset + max(offset+nbytes)); it needs no stat and is exact
+	 * for the sanity check below. Tensor reads use SEEK_SET, which nfsfsd handles. */
+	ctx->file_size = ctx->data_offset + max_end;
 	if (ctx->data_offset > ctx->file_size)
 		goto fail;
+	ctx->str_arena = src.str_arena;
+	src.str_arena = NULL;
 	return ctx;
 
 fail:
 	free(src.buf);
+	str_arena_free(src.str_arena);
 	gguf_close(ctx);
 	return NULL;
 }
@@ -302,11 +349,9 @@ void gguf_close(gguf_context *ctx)
 			kv_free(&ctx->kv[i]);
 		free(ctx->kv);
 	}
-	if (ctx->tensors) {
-		for (uint64_t i = 0; i < ctx->n_tensors; i++)
-			free(ctx->tensors[i].name);
+	if (ctx->tensors)
 		free(ctx->tensors);
-	}
+	str_arena_free((gguf_strblk *)ctx->str_arena);
 	if (ctx->fp)
 		fclose(ctx->fp);
 	free(ctx);
@@ -394,9 +439,17 @@ uint64_t gguf_tensor_nbytes(const gguf_tensor_info *ti)
 int gguf_tensor_read(const gguf_context *ctx, const gguf_tensor_info *ti,
 		     uint64_t off, void *buf, uint64_t n)
 {
+	struct timespec t0, t1;
+	int rc;
 	if (off + n > gguf_tensor_nbytes(ti))
 		return -1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	if (fseeko(ctx->fp, (off_t)(ctx->data_offset + ti->offset + off), SEEK_SET))
 		return -1;
-	return fread(buf, 1, (size_t)n, ctx->fp) == (size_t)n ? 0 : -1;
+	rc = fread(buf, 1, (size_t)n, ctx->fp) == (size_t)n ? 0 : -1;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	gguf_read_account(n,
+			  (unsigned long long)(t1.tv_sec - t0.tv_sec) * 1000000000ull +
+			  (unsigned long long)(t1.tv_nsec - t0.tv_nsec));
+	return rc;
 }

@@ -9,6 +9,7 @@
 #include "kfe.h"
 #include "kfe_lex.h"
 #include "kfe_builtins.h"
+#include "../kmeta.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -42,7 +43,7 @@ typedef struct {
     int          extern_c_depth;   /* open extern "C" { } blocks            */
     int          pending_reqd_wg[3];/* __launch_bounds__ awaiting its kernel */
     int          has_pending_wg;
-    struct { int line; int rows; } pragmas[64]; /* q8b_rows_per_group scan   */
+    struct { int line; int rows; int grid_stride; char param[32]; } pragmas[64]; /* pragma scan */
     int          npragmas;
     /* ---- function templates (constant integer parameters only) ---------- */
     struct {
@@ -50,6 +51,8 @@ typedef struct {
         char *params[4];
         int   nparams;
         int   tok_start, tok_end;  /* definition span in L->toks            */
+        kfe_token *toks;           /* owned copy: nested instantiation swaps L */
+        int   ntoks;
     } tmpls[32];
     int ntmpls;
     struct {
@@ -484,7 +487,7 @@ static int parse_type(Parser *P, kfe_type *out, int *is_const)
                 t = td;
                 if (cconst) t.is_const = 1;
                 if (is_const) *is_const = cconst;
-                t.as = (t.pointer ? as : t.as);
+                if (as != KFE_AS_PRIVATE) t.as = as;
                 /* allow trailing '*' */
                 while (is_punct(P, P_MUL)) {
                     adv(P);
@@ -859,6 +862,13 @@ static kfe_expr *parse_primary(Parser *P)
                     }
                 }
             }
+        /* CUDA device-side launch <<<grid, block>>>: the lexer splits it into
+         * '<<' '<', so it never reaches the call path.  Diagnose it here. */
+        if (is_punct(P, P_SHL) && tkn(P,1)->kind == TK_PUNCT &&
+            tkn(P,1)->punct == P_LT) {
+            perr(P, "dynamic parallelism not implemented (dynamic_parallelism)");
+            return NULL;
+        }
         /* function/builtin call? */
         if (is_punct(P, P_LPAREN)) {
             kfe_expr *e = new_expr(E_CALL);
@@ -875,6 +885,14 @@ static kfe_expr *parse_primary(Parser *P)
                 }
             }
             expect_punct(P, P_RPAREN, "')'");
+            /* CUDA device-side launch <<<grid, block>>>: dynamic parallelism is
+             * out of scope this period.  Hard-diagnose with the capability it
+             * needs rather than letting the kernel drop as a parse warning. */
+            if (is_punct(P, P_SHL) && tkn(P,1)->kind == TK_PUNCT &&
+                tkn(P,1)->punct == P_LT) {
+                perr(P, "dynamic parallelism not implemented (dynamic_parallelism)");
+                return NULL;
+            }
             /* resolve builtin vs user function */
             if (tmpl_fn) {
                 e->callee = tmpl_fn;
@@ -1324,10 +1342,15 @@ static kfe_type kfe_builtin_result_type(Parser *P, int id, kfe_expr **args, int 
     /* ---- CUDA intrinsics ---- */
     case BI_SYNCWARP:
         return mk_scalar(KFE_VOID);
+        /* result is the old value: same scalar type as the value argument */
+        return (nargs > 1 && args[1]) ? args[1]->type : mk_scalar(KFE_INT);
     case BI_F2I_RN:
         return mk_scalar(KFE_INT);
     case BI_BYTE_PERM:
         return mk_scalar(KFE_UINT);
+    case BI_DP4A:
+        return (nargs > 2 && args[2] && args[2]->type.base == KFE_UINT)
+               ? mk_scalar(KFE_UINT) : mk_scalar(KFE_INT);
     case BI_H2F: case BI_FDIV: case BI_FRCP:
         r = mk_scalar(KFE_FLOAT); r.vec = a0.vec; return r;
     case BI_F2H: case BI_USHORT_AS_HALF:
@@ -1339,6 +1362,51 @@ static kfe_type kfe_builtin_result_type(Parser *P, int id, kfe_expr **args, int 
         return (nargs > 1 && args[1]) ? args[1]->type : a0;
     case BI_MAKE_VEC:
         return a0;  /* concrete vector type already set at the call site */
+    case BI_ATOMIC_ADD:
+    case BI_ATOMIC_SUB:
+    case BI_ATOMIC_EXCH:
+    case BI_ATOMIC_MIN:
+    case BI_ATOMIC_MAX:
+    case BI_ATOMIC_AND:
+    case BI_ATOMIC_OR:
+    case BI_ATOMIC_XOR:
+    case BI_ATOMIC_CAS:
+        r = a0; r.pointer = 0; r.is_const = 0; return r;
+    case BI_BALLOT_SYNC:
+    case BI_ACTIVEMASK:
+    case BI_FLOAT_AS_UINT:
+    case BI_BREV:
+        return mk_scalar(KFE_UINT);
+    case BI_ANY_SYNC:
+    case BI_ALL_SYNC:
+    case BI_FLOAT_AS_INT:
+    case BI_FFS:
+    case BI_POPCLL:
+    case BI_CLZLL:
+        return mk_scalar(KFE_INT);
+    case BI_INT_AS_FLOAT:
+    case BI_UINT_AS_FLOAT:
+    case BI_LOW2FLOAT:
+    case BI_HIGH2FLOAT:
+        return mk_scalar(KFE_FLOAT);
+    case BI_LOW2HALF:
+    case BI_HIGH2HALF:
+    case BI_HADD:
+    case BI_HSUB:
+    case BI_HMUL:
+    case BI_HFMA:
+        return mk_scalar(KFE_HALF);
+    case BI_HALVES2HALF2:
+    case BI_FLOAT22HALF2:
+    case BI_FLOAT2HALF2:
+    case BI_HADD2:
+    case BI_HSUB2:
+    case BI_HMUL2:
+    case BI_HFMA2:
+    case BI_HNEG2:
+        r = mk_scalar(KFE_HALF); r.vec = 2; return r;
+    case BI_HALF22FLOAT2:
+        r = mk_scalar(KFE_FLOAT); r.vec = 2; return r;
     /* everything else: result shape follows the widest argument.  OpenCL-C
      * broadcasts scalar operands against vector ones, so a mixed call such as
      * fma(float, float4, float4) yields float4 -- not the first arg's scalar
@@ -1506,7 +1574,7 @@ static kfe_stmt *parse_local_decl(Parser *P, kfe_type base, int is_const)
     for (;;) {
         kfe_type t = base;
         char *name;
-        int is_array = 0, alen = 0, dim1 = 0, elem, bytesz, sym;
+        int is_array = 0, alen = 0, dim1 = 0, is_extern_sh = 0, elem, bytesz, sym;
         kfe_stmt *s;
         if (first) { t.pointer = base_ptr; first = 0; }
         while (is_punct(P, P_MUL)) {
@@ -1517,31 +1585,40 @@ static kfe_stmt *parse_local_decl(Parser *P, kfe_type base, int is_const)
         name = expect_ident(P, "variable name");
         if (!name) return NULL;
         if (eat_punct(P, P_LBRACK)) {
-            kfe_expr *sze; long long v;
             is_array = 1;
-            sze = parse_assignment(P);
-            if (sze && const_int(sze, &v) && v > 0 && v <= 65536) alen = (int)v;
-            else { perr(P, "array size must be a positive constant"); return NULL; }
-            expect_punct(P, P_RBRACK, "']'");
-            if (eat_punct(P, P_LBRACK)) {
-                /* 2D array: flatten to alen*dim1; indexing folds i*dim1+j */
-                kfe_expr *sze2; long long v2;
-                sze2 = parse_assignment(P);
-                if (sze2 && const_int(sze2, &v2) && v2 > 0 && v2 <= 65536) {
-                    dim1 = (int)v2; alen *= dim1;
-                } else { perr(P, "array size must be a positive constant"); return NULL; }
+            if (t.as == KFE_AS_LOCAL && is_punct(P, P_RBRACK)) {
+                /* Dynamic shared memory: extern __shared__ T name[]; */
+                adv(P);
+                is_extern_sh = 1;
+                alen = 0;
+            } else {
+                kfe_expr *sze; long long v;
+                sze = parse_assignment(P);
+                if (sze && const_int(sze, &v) && v > 0 && v <= 65536) alen = (int)v;
+                else { perr(P, "array size must be a positive constant"); return NULL; }
                 expect_punct(P, P_RBRACK, "']'");
+                if (eat_punct(P, P_LBRACK)) {
+                    /* 2D array: flatten to alen*dim1; indexing folds i*dim1+j */
+                    kfe_expr *sze2; long long v2;
+                    sze2 = parse_assignment(P);
+                    if (sze2 && const_int(sze2, &v2) && v2 > 0 && v2 <= 65536) {
+                        dim1 = (int)v2; alen *= dim1;
+                    } else { perr(P, "array size must be a positive constant"); return NULL; }
+                    expect_punct(P, P_RBRACK, "']'");
+                }
             }
         }
         elem = kfe_type_size(&t);
         if (elem <= 0) elem = 1;
-        bytesz = is_array ? elem * alen : elem;
+        bytesz = is_extern_sh ? 0 : (is_array ? elem * alen : elem);
         sym = add_symbol(P, name, t, is_array, bytesz, 0);
         if (sym < 0) return NULL;
         P->curfn->syms[sym].array_dim1 = dim1;
+        P->curfn->syms[sym].is_extern_shared = is_extern_sh;
         s = new_stmt(S_DECL);
         s->type = t; s->name = dupstr(name); s->sym = sym;
         s->is_array = is_array; s->array_len = alen;
+        s->is_extern_shared = is_extern_sh;
         if (eat_punct(P, P_ASSIGN)) {
             if (is_punct(P, P_LBRACE)) {
                 kfe_expr *e = new_expr(E_COMPOUND);
@@ -1590,6 +1667,23 @@ static kfe_stmt *parse_block(Parser *P)
     return b;
 }
 
+static kfe_expr *dup_expr(kfe_expr *e)
+{
+    kfe_expr *n;
+    int i;
+    if (!e) return NULL;
+    n = (kfe_expr *)calloc(1, sizeof(*n));
+    if (!n) return NULL;
+    *n = *e;
+    n->a = dup_expr(e->a);
+    n->b = dup_expr(e->b);
+    n->c = dup_expr(e->c);
+    n->name = e->name ? dupstr(e->name) : NULL;
+    for (i = 0; i < e->nargs; i++) n->args[i] = dup_expr(e->args[i]);
+    for (i = 0; i < e->ninit; i++) n->init[i] = dup_expr(e->init[i]);
+    return n;
+}
+
 static kfe_stmt *parse_statement(Parser *P)
 {
     if (P->has_err) return NULL;
@@ -1603,6 +1697,84 @@ static kfe_stmt *parse_statement(Parser *P)
             if (!is_punct(P,P_SEMI)) s->expr = parse_expr(P);
             expect_punct(P,P_SEMI,"';'");
             return s;
+        }
+        /* Inline PTX.  Only the sub-byte tensor-core MMA the quantised GEMV
+         * kernels use is supported; it is desugared into a call to the
+         * __intrinsic_imma GLSL builtin (4 outputs, 7 inputs) which the GA10B
+         * backend lowers to IMMA.  Anything else is a hard error, not ignored. */
+        if (!strcmp(w,"asm") || !strcmp(w,"__asm__")) {
+            adv(P);
+            if (tk(P)->kind==TK_IDENT &&
+                (!strcmp(tk(P)->text,"volatile") || !strcmp(tk(P)->text,"__volatile__")))
+                adv(P);
+            if (!expect_punct(P,P_LPAREN,"'('")) return NULL;
+            if (tk(P)->kind != TK_STRING) { perr(P,"asm template must be a string literal"); return NULL; }
+            int mma_variant = -1;   /* 0: 16864 u4/s4  1: 16832 u8/s8  2: 16832 s8/s8 */
+            if (strstr(tk(P)->text,"mma.sync.aligned.m16n8k64.row.col.s32.u4.s4.s32"))
+                mma_variant = 0;
+            else if (strstr(tk(P)->text,"mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32"))
+                mma_variant = 1;
+            else if (strstr(tk(P)->text,"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"))
+                mma_variant = 2;
+            if (mma_variant < 0) {
+                perr(P,"unsupported inline asm (mma.sync m16n8k64 u4/s4 or m16n8k32 u8/s8 s8/s8)");
+                return NULL;
+            }
+            adv(P);
+            kfe_expr *outs[4]; int nout = 0;
+            kfe_expr *ins[8];  int nin = 0;
+            for (int sect = 0; sect < 2; sect++) {
+                if (!is_punct(P,P_COLON)) break;
+                adv(P);
+                if (is_punct(P,P_COLON) || is_punct(P,P_RPAREN)) continue;
+                for (;;) {
+                    if (tk(P)->kind != TK_STRING) { perr(P,"asm operand needs a constraint string"); return NULL; }
+                    int is_out = (tk(P)->text[0]=='='); adv(P);
+                    if (!expect_punct(P,P_LPAREN,"'('")) return NULL;
+                    kfe_expr *oe = parse_expr(P);
+                    if (!expect_punct(P,P_RPAREN,"')'")) return NULL;
+                    if (!oe) return NULL;
+                    if (is_out) {
+                        if (sect != 0 || nout >= 4) { perr(P,"bad asm output operand"); return NULL; }
+                        outs[nout++] = oe;
+                    } else {
+                        if (sect != 1 || nin >= 8) { perr(P,"bad asm input operand"); return NULL; }
+                        ins[nin++] = oe;
+                    }
+                    if (!is_punct(P,P_COMMA)) break;
+                    adv(P);
+                }
+            }
+            if (!expect_punct(P,P_RPAREN,"')'")) return NULL;
+            expect_punct(P,P_SEMI,"';'");
+            if (nout != 4) { perr(P,"mma asm needs 4 outputs"); return NULL; }
+            /* the s8/s8 form names only 4 inputs and repeats the zero register
+             * for the remaining A/B/C slots: expand to the full 7. */
+            kfe_expr *full[7];
+            if (mma_variant == 2 && nin == 4) {
+                full[0]=ins[0]; full[1]=ins[1]; full[2]=ins[3]; full[3]=dup_expr(ins[3]);
+                full[4]=ins[2]; full[5]=dup_expr(ins[3]); full[6]=dup_expr(ins[3]);
+            } else if (nin == 7) {
+                for (int i = 0; i < 7; i++) full[i] = ins[i];
+            } else { perr(P,"mma asm needs 7 inputs (or 4 for the s8/s8 form)"); return NULL; }
+            kfe_expr *call = new_expr(E_CALL);
+            call->name = dupstr(mma_variant ? "__intrinsic_imma8" : "__intrinsic_imma");
+            call->is_builtin = 1;
+            call->builtin_id = mma_variant ? BI_IMMA8 : BI_IMMA;
+            for (int i = 0; i < 4; i++) call->args[i] = outs[i];
+            for (int i = 0; i < 7; i++) call->args[4+i] = full[i];
+            call->nargs = 11;
+            if (mma_variant) {
+                kfe_expr *ve = new_expr(E_CONST_INT);
+                ve->li = mma_variant;   /* 1 = u8/s8, 2 = s8/s8 */
+                ve->type = outs[0]->type;
+                call->args[11] = ve;
+                call->nargs = 12;
+            }
+            call->type = outs[0]->type;
+            kfe_stmt *st = new_stmt(S_EXPR);
+            st->expr = call;
+            return st;
         }
         if (!strcmp(w,"break"))    { adv(P); expect_punct(P,P_SEMI,"';'"); return new_stmt(S_BREAK); }
         if (!strcmp(w,"continue")) { adv(P); expect_punct(P,P_SEMI,"';'"); return new_stmt(S_CONTINUE); }
@@ -1682,7 +1854,9 @@ static kfe_stmt *parse_statement(Parser *P)
 
     if (is_type_start(P)) {
         kfe_type t; int c=0;
-        if (!parse_type(P,&t,&c)) { perr(P,"bad declaration"); return NULL; }
+        if (!parse_type(P,&t,&c)) {
+            perr(P,"bad declaration"); return NULL;
+        }
         return parse_local_decl(P,t,c);
     }
     {
@@ -1728,9 +1902,14 @@ static void free_function(kfe_function *f);
 
 /* recover from a failed top-level declaration: warn, drop any partially
  * registered functions, reset per-function parser state, skip the rest of
- * the declaration and keep parsing the TU. */
-static void recover_top(Parser *P, int nfuncs_before)
+ * the declaration and keep parsing the TU.  When the declaration carried a
+ * __global__ kernel, record its name and the diagnostic so the driver can
+ * account for the loss instead of silently shrinking the kernel set. */
+static void recover_top(Parser *P, int nfuncs_before, int decl_start)
 {
+    int start = decl_start, end, i;
+    char reason[512];
+    snprintf(reason, sizeof reason, "%s", P->err);
     pwarn(P, "skipping out-of-subset declaration: %s", P->err);
     while (P->prog->nfuncs > nfuncs_before)
         free_function(P->prog->funcs[--P->prog->nfuncs]);
@@ -1743,6 +1922,42 @@ static void recover_top(Parser *P, int nfuncs_before)
     P->has_err = 0;
     P->err[0] = 0;
     skip_declaration(P);
+    end = P->L->pos;
+
+    /* find "__global__ [void] [__launch_bounds__(...)] <name>" in the span */
+    for (i = start; i < end; i++) {
+        kfe_token *t = &P->L->toks[i];
+        int j = i + 1;
+        if (t->kind != TK_IDENT || strcmp(t->text, "__global__")) continue;
+        while (j < end && P->L->toks[j].kind == TK_IDENT &&
+               !strcmp(P->L->toks[j].text, "void")) j++;
+        while (j < end && P->L->toks[j].kind == TK_IDENT &&
+               (!strcmp(P->L->toks[j].text, "__launch_bounds__") ||
+                !strcmp(P->L->toks[j].text, "__attribute__"))) {
+            int depth = 0;
+            j++;
+            while (j < end) {
+                kfe_token *q = &P->L->toks[j];
+                if (q->kind == TK_PUNCT && q->punct == P_LPAREN) depth++;
+                else if (q->kind == TK_PUNCT && q->punct == P_RPAREN) {
+                    depth--;
+                    if (depth == 0) { j++; break; }
+                }
+                j++;
+            }
+        }
+        if (j < end && P->L->toks[j].kind == TK_IDENT) {
+            kfe_dropped *nd = (kfe_dropped *)realloc(
+                P->prog->dropped,
+                (size_t)(P->prog->ndropped + 1) * sizeof(*nd));
+            if (!nd) return;
+            P->prog->dropped = nd;
+            nd[P->prog->ndropped].name = strdup(P->L->toks[j].text);
+            nd[P->prog->ndropped].reason = strdup(reason);
+            P->prog->ndropped++;
+        }
+        break;
+    }
 }
 
 static int capture_reqd_wg(Parser *P, kfe_function *f)
@@ -1805,7 +2020,7 @@ static kfe_function *parse_function_rest(Parser *P, int is_kernel, int is_device
             if (!parse_type(P,&pt,&c)) { perr(P,"bad parameter type"); break; }
             pn = (tk(P)->kind==TK_IDENT) ? expect_ident(P,"parameter name") : dupstr("_");
             sz = kfe_type_size(&pt);
-            if (sz <= 0) sz = (int)sizeof(void*);
+            if (sz <= 0) sz = (int)KMETA_PTR_BYTES;
             if (add_symbol(P, pn, pt, 0, sz, 1) < 0) break;
             f->nparams++;
             if (!eat_punct(P,P_COMMA)) break;
@@ -1900,7 +2115,9 @@ static void parse_global_var(Parser *P, kfe_type base, char *firstname)
                 init = parse_assignment(P);
             }
         }
-        add_global(P, name, t, is_array, bytesz, init);
+        int gi = add_global(P, name, t, is_array, bytesz, init);
+        if (gi >= 0 && t.as == KFE_AS_LOCAL && is_array && alen == 0)
+            P->prog->globals[gi].is_extern_shared = 1;
         firstname = NULL;
         if (eat_punct(P,P_COMMA)) {
             firstname = expect_ident(P,"global name");
@@ -1927,6 +2144,7 @@ static void seed_constants(Parser *P)
     add_const_int(P, "CHAR_MIN", -128);
     add_const_int(P, "CLK_LOCAL_MEM_FENCE", 1);
     add_const_int(P, "CLK_GLOBAL_MEM_FENCE", 2);
+    add_const_int(P, "warpSize", 32);
 }
 
 /* __launch_bounds__(maxThreads[, minBlocksPerSM]) -> pending reqd wg size.
@@ -2016,7 +2234,7 @@ static kfe_function *instantiate_template(Parser *P, int ti,
                                           const long long *args, int nargs)
 {
     int i, j, n, nfuncs_before, off;
-    kfe_lexer L2;
+    kfe_lexer L2 = {0};
     Parser P2;
     kfe_function *f = NULL;
     char mangled[128];
@@ -2040,11 +2258,13 @@ static kfe_function *instantiate_template(Parser *P, int ti,
     if (P->ninsts >= 64) { perr(P, "too many template instantiations"); return NULL; }
 
     n = P->tmpls[ti].tok_end - P->tmpls[ti].tok_start;
-    memset(&L2, 0, sizeof(L2));
     L2.toks = (kfe_token *)calloc((size_t)n + 1, sizeof(kfe_token));
     if (!L2.toks) { perr(P, "out of memory"); return NULL; }
     for (i = 0; i < n; i++) {
-        kfe_token *t = &P->L->toks[P->tmpls[ti].tok_start + i];
+        /* use the owned copy: during nested instantiation P->L is the
+         * substituted inner lexer, so the original span indices are stale */
+        kfe_token *t = P->tmpls[ti].toks ? &P->tmpls[ti].toks[i]
+                                        : &P->L->toks[P->tmpls[ti].tok_start + i];
         L2.toks[i] = *t;
         if (t->kind == TK_IDENT) {
             for (j = 0; j < nargs; j++) {
@@ -2179,9 +2399,45 @@ static void scan_pragmas(Parser *P, const char *source)
             if (isdigit((unsigned char)*p) && P->npragmas < 64) {
                 P->pragmas[P->npragmas].line = line;
                 P->pragmas[P->npragmas].rows = atoi(p);
+                P->pragmas[P->npragmas].grid_stride = 0;
+                P->pragmas[P->npragmas].param[0] = '\0';
+                /* optional row-count parameter name(s): the launcher sizes
+                 * the grid from those arguments (one workgroup per N rows);
+                 * several space-separated names flag every row count of a
+                 * fused multi-weight kernel (the launch sums them) */
+                while (isdigit((unsigned char)*p)) p++;
+                while (*p==' '||*p=='\t') p++;
+                if (isalpha((unsigned char)*p) || *p=='_') {
+                    int n = 0;
+                    for (;;) {
+                        while ((isalnum((unsigned char)*p) || *p=='_') &&
+                               n < 30)
+                            P->pragmas[P->npragmas].param[n++] = *p++;
+                        /* names stay on the pragma line: a newline ends the
+                         * list (the next line is the kernel declaration) */
+                        const char *q = p;
+                        while (*q==' '||*q=='\t') q++;
+                        if (*q=='\n' || *q=='\0' ||
+                            !(isalpha((unsigned char)*q) || *q=='_') || n >= 30)
+                            break;
+                        p = q;
+                        P->pragmas[P->npragmas].param[n++] = ' ';
+                    }
+                    P->pragmas[P->npragmas].param[n] = '\0';
+                }
                 P->npragmas++;
             }
             s = p;
+            continue;
+        }
+        if (strncmp(s, "v3d_grid_stride", 15) == 0) {
+            if (P->npragmas < 64) {
+                P->pragmas[P->npragmas].line = line;
+                P->pragmas[P->npragmas].rows = 0;
+                P->pragmas[P->npragmas].grid_stride = 1;
+                P->npragmas++;
+            }
+            s += 15;
             continue;
         }
         s++;
@@ -2201,7 +2457,13 @@ static void assign_pragmas(Parser *P)
                 (!best || f->start_line < best->start_line))
                 best = f;
         }
-        if (best) best->rows_per_group = P->pragmas[i].rows;
+        if (best) {
+            if (P->pragmas[i].rows) best->rows_per_group = P->pragmas[i].rows;
+            if (P->pragmas[i].rows && P->pragmas[i].param[0])
+                snprintf(best->rows_param, sizeof best->rows_param, "%s",
+                         P->pragmas[i].param);
+            if (P->pragmas[i].grid_stride) best->grid_stride = 1;
+        }
     }
 }
 
@@ -2229,15 +2491,18 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
 
     {
         int nfuncs_before = prog->nfuncs;
+        int decl_start = P.L->pos;
         while (tk(&P)->kind != TK_EOF) {
             int is_kernel = 0, is_device = 0;
             kfe_type ret; int c = 0;
             char *name;
             if (P.has_err) {
-                recover_top(&P, nfuncs_before);
+                recover_top(&P, nfuncs_before, decl_start);
                 nfuncs_before = prog->nfuncs;
+                decl_start = P.L->pos;
                 continue;
             }
+            decl_start = P.L->pos;
             nfuncs_before = prog->nfuncs;
             /* extern "C" [ { ] linkage specification */
             if (is_ident(&P,"extern") && tkn(&P,1)->kind == TK_STRING) {
@@ -2260,6 +2525,7 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
                     adv(&P);
                     for (;;) {
                         if (is_ident(&P,"int")) adv(&P);
+                        else if (is_ident(&P,"bool")) adv(&P);
                         else if (is_ident(&P,"unsigned")) {
                             adv(&P);
                             if (is_ident(&P,"int")) adv(&P);
@@ -2286,6 +2552,17 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
                         P.tmpls[ti].nparams = np;
                         P.tmpls[ti].tok_start = ts;
                         P.tmpls[ti].tok_end = te;
+                        P.tmpls[ti].ntoks = te - ts;
+                        P.tmpls[ti].toks = (kfe_token *)calloc(
+                            (size_t)(te - ts > 0 ? te - ts : 1), sizeof(kfe_token));
+                        if (P.tmpls[ti].toks) {
+                            int k;
+                            for (k = 0; k < te - ts; k++) {
+                                kfe_token *src2 = &P.L->toks[ts + k];
+                                P.tmpls[ti].toks[k] = *src2;
+                                if (src2->text) P.tmpls[ti].toks[k].text = dupstr(src2->text);
+                            }
+                        }
                         continue;
                     }
                     pwarn(&P, "skipping template declaration (unsupported form)");
@@ -2345,7 +2622,7 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
             }
         }
         if (P.has_err)
-            recover_top(&P, nfuncs_before);
+            recover_top(&P, nfuncs_before, decl_start);
     }
 
     if (P.warn[0])
@@ -2408,6 +2685,11 @@ void kfe_program_free(kfe_program *p)
     for (i = 0; i < p->nglobals; i++) { free(p->globals[i].name); free(p->globals[i].data); }
     free(p->globals);
     free(p->warnings);
+    for (i = 0; i < p->ndropped; i++) {
+        free(p->dropped[i].name);
+        free(p->dropped[i].reason);
+    }
+    free(p->dropped);
     free(p);
 }
 

@@ -101,7 +101,19 @@ static const char *SHDEV =
     "    __shared__ float red[32];\n"
     "    red[threadIdx.x] = 1.0f;\n"
     "    __syncthreads();\n"
-    "    y[blockIdx.x] = sum_red(red);\n"
+    "    const float *rp = red + blockIdx.x;\n"
+    "    y[blockIdx.x] = sum_red(red) + rp[1];\n"
+    "}\n"
+    "}\n";
+
+static const char *PTRSEL =
+    "extern \"C\" {\n"
+    "__global__ void ptrsel(const float *a, const float *b, float *y, int n)\n"
+    "{\n"
+    "    const float *p = n ? a : b;\n"
+    "    const float *z = n ? a : NULL;\n"
+    "    y[0] = p[0];\n"
+    "    if (z) y[1] = z[0]; else y[1] = 0.0f;\n"
     "}\n"
     "}\n";
 
@@ -192,7 +204,7 @@ static const char *GAP_VEC =
     "    const float4 *a4 = (const float4 *)a, *b4 = (const float4 *)b;\n"
     "    f4 v = a4[threadIdx.x];\n"
     "    float4 w = b4[threadIdx.x];\n"
-    "    c[threadIdx.x] = v.x + v.w + w.y;\n"
+    "    c[threadIdx.x] = fmaf(v.x, v.w, w.y);\n"
     "}\n"
     "}\n";
 
@@ -266,7 +278,7 @@ static void run(const char *name, const char *body, int dump)
     if (!p) { printf("  FAIL: %s parse: %s\n", name, err); g_fail++; return; }
     k = kfe_program_find_kernel(p, name);
     if (!k) { printf("  FAIL: %s kernel not found\n", name); g_fail++; kfe_program_free(p); return; }
-    glsl = kudacc_glsl_kernel(p, k, &meta, err, sizeof err);
+    glsl = kudacc_glsl_kernel(p, k, &meta, err, sizeof err, KMETA_GLSL_ES310);
     if (!glsl) { printf("  FAIL: %s codegen: %s\n", name, err); g_fail++; kfe_program_free(p); return; }
     printf("  ok:   %s emitted %zu bytes GLSL\n", name, strlen(glsl));
     check(meta.pointer_count > 0, "  pointer params classified");
@@ -285,6 +297,22 @@ static void run(const char *name, const char *body, int dump)
     if (!strcmp(name, "shdev")) {
         check(meta.shared_size >= 128, "  shared array counted");
         check(strstr(glsl, "sh") != NULL, "  shared globals emitted");
+        check(strstr(glsl, "uint s2 = (0u + uint(gl_WorkGroupID.x) * 4u);") &&
+              strstr(glsl, "sh1[(s2 + uint(1) * 4u) / 4u]"),
+              "  local shared pointer keeps its byte offset");
+    }
+    if (!strcmp(name, "words")) {
+        check(strstr(glsl, "uint t0 = (uint(0u) + uint(gl_LocalInvocationID.x));") &&
+              strstr(glsl, "b0[t0]"),
+              "  hoisted word index is not divided twice");
+    }
+    if (!strcmp(name, "ptrsel")) {
+        check(strstr(glsl, "(p3 ?") == NULL, "  integer word-address condition converted to bool");
+        check(strstr(glsl, "uint bs4 = ((p3 != 0)) ? 1u : 0u;") &&
+              strstr(glsl, "(bs4 == 0u)") && strstr(glsl, "(bs4 == 1u)"),
+              "  ternary pointer selects between both SSBO bindings");
+        check(strstr(glsl, "if (((p3 != 0) ? ((u_null_mask & 0x1u) == 0u) : false))") != NULL,
+              "  ternary pointer nullness follows the runtime condition");
     }
     if (!strcmp(name, "rmsnorm")) {
         check(meta.uses_shuffle == 1, "  shuffle flagged");
@@ -295,6 +323,8 @@ static void run(const char *name, const char *body, int dump)
     }
     if (!strcmp(name, "gap_vec")) {
         check(strstr(glsl, "vec4 s") != NULL, "  typedef struct shaped to vec4");
+        check(strstr(glsl, "__intrinsic_ffma") != NULL,
+              "  fmaf keeps fused-operation semantics");
     }
     if (!strcmp(name, "gap_arr")) {
         check(meta.shared_size >= (8 * 16 + 4 * 32) * 4,
@@ -313,9 +343,9 @@ static void run(const char *name, const char *body, int dump)
               "  int8_t* param uses byte SSBO");
         check(meta.params[3].elem_base == KMETA_ELEM_UINT16,
               "  int16_t* param uses halfword SSBO");
-        check(strstr(glsl, "& 0xffu) << 24u) >> 24)") != NULL,
+        check(strstr(glsl, "& 0xffu) << 24) >> 24)") != NULL,
               "  int8_t read sign-extended");
-        check(strstr(glsl, ">> 1u) & 1u) * 16u)) & 0xffffu) << 16u) >> 16)") != NULL,
+        check(strstr(glsl, ">> 1u) & 1u) * 16u)) & 0xffffu) << 16) >> 16)") != NULL,
               "  int16_t read uses halfword shift and sign-extension");
         check(strstr(glsl, ">> 1u) & 1u) * 16u)) & 0xffffu)") != NULL,
               "  uint16_t read uses halfword shift and outer parens");
@@ -343,11 +373,14 @@ static void sidecar_test(void)
     struct kmeta_kernel r0, r1;
     const char *payload;
 
-    /* two compilable kernels + one out-of-subset kernel (switch) */
+    /* two compilable kernels + one out-of-subset kernel (switch fall-through) */
     snprintf(src, sizeof src, "%s%s%s"
         "__global__ void bad_switch(float *x)\n"
         "{\n"
-        "    switch (threadIdx.x) { case 0: x[0] = 1.0f; break; }\n"
+        "    switch (threadIdx.x) {\n"
+        "    case 0: x[0] = 1.0f;\n"
+        "    case 1: x[1] = 2.0f; break;\n"
+        "    }\n"
         "}\n", PRE, SCALE, SHDEV);
     p = kfe_parse(src, err, sizeof err);
     if (!p) { printf("  FAIL: sidecar parse: %s\n", err); g_fail++; return; }
@@ -381,6 +414,13 @@ int main(int argc, char **argv)
     run("silu", SILU, dump);
     run("shfl_sum", SHFL, dump);
     run("shdev", SHDEV, dump);
+    kudacc_glsl_set_word_index(1);
+    run("ptrsel", PTRSEL, dump);
+    run("words", "__global__ void words(const uint8_t *p, uint32_t *out) {\n"
+        "    uint32_t v = ((const uint32_t *)p)[threadIdx.x];\n"
+        "    out[threadIdx.x] = v;\n}\n", dump);
+    kudacc_glsl_set_word_index(0);
+    run("ptrsel", PTRSEL, dump);
     run("rmsnorm", RMSNORM, dump);
     run("gap_vec", GAP_VEC, dump);
     run("gap_arr", GAP_ARR, dump);

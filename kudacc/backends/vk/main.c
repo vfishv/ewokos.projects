@@ -167,6 +167,26 @@ static int match_shfl_add_stmt(const char *t, const char *iv, char acc[64])
     return strcmp(t, pat) == 0;
 }
 
+static char *rewrite_glsl_intrinsics(const char *src)
+{
+    if (!src) return NULL;
+    struct strbuf sb = {0};
+    const char *p = src;
+    while (*p) {
+        if (!strncmp(p, "__intrinsic_ffma(", 17)) {
+            sb_puts(&sb, "fma(");
+            p += 17;
+        } else if (!strncmp(p, "__intrinsic_expf(", 17)) {
+            sb_puts(&sb, "exp(");
+            p += 17;
+        } else {
+            sb_append(&sb, p, 1);
+            p++;
+        }
+    }
+    return sb.data;
+}
+
 static char *rewrite_subgroup_add(const char *body, int *out_used)
 {
     *out_used = 0;
@@ -247,7 +267,7 @@ static char *transform_glsl_to_vulkan(const char *glsl, size_t glsl_len,
 
         if (!in_body) {
             char utype[64], uname[64];
-            if (!strcmp(trim, "#version 310 es")) {
+            if (!strcmp(trim, "#version 310 es") || !strcmp(trim, "#version 320 es")) {
                 sb_puts(&head, "#version 450\n");
                 free(line);
                 continue;
@@ -295,13 +315,14 @@ static char *transform_glsl_to_vulkan(const char *glsl, size_t glsl_len,
                 free(line);
                 continue;
             }
-            if (trim[0] == '#' || trim[0] == '\0' || !strncmp(trim, "layout(", 7)) {
+            if (!strncmp(trim, "void main(", 10)) {
+                in_body = 1;
+            } else if (trim[0] == '#' || trim[0] == '\0' || !strncmp(trim, "layout(", 7)) {
                 sb_append(&head, line, llen);
                 sb_puts(&head, "\n");
                 free(line);
                 continue;
             }
-            in_body = 1;
         }
 
         sb_append(&body, line, llen);
@@ -310,7 +331,9 @@ static char *transform_glsl_to_vulkan(const char *glsl, size_t glsl_len,
     }
 
     int used_arith = 0;
-    char *opt_body = rewrite_subgroup_add(body.data, &used_arith);
+    char *intr_body = rewrite_glsl_intrinsics(body.data);
+    char *opt_body = rewrite_subgroup_add(intr_body, &used_arith);
+    free(intr_body);
 
     struct strbuf out = {0};
     if (head.len) {
