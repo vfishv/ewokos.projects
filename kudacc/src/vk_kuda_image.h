@@ -1,7 +1,6 @@
 /*
- * vk_kuda_image.h - Portable Vulkan SPIR-V kernel container ("KVK1") emitted
- * by kudacc-vk and consumed by libkuda-vk (runs on Lisuan 7G100, AMD RX 6600,
- * or any Vulkan 1.1 compute GPU).
+ * vk_kuda_image.h - Portable Vulkan 1.1 SPIR-V kernel container ("KVK1")
+ * emitted by kudacc-vk for any Vulkan 1.1 compute device.
  *
  * Layout (little-endian, SPIR-V payloads 4-byte aligned):
  *   struct vk_kuda_header
@@ -15,6 +14,7 @@
 #include "kmeta.h"
 
 #define VK_KUDA_MAGIC       0x314B564Bu /* "KVK1" little-endian */
+#define VK_KUDA_SPV_MAGIC   0x07230203u /* SPIR-V magic word */
 #define VK_KUDA_VERSION     1u
 #define VK_KUDA_MAX_PC      32u         /* max 4-byte push-constant slots (128B) */
 

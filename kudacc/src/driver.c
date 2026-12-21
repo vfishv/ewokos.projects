@@ -10,6 +10,7 @@
  *       -> bin/kudacc-nv <sidecar> -o <cubin>   (sm_87 SASS -> cubin)
  *       -> bin/kudacc-qc <sidecar> -o <q8b>     (ir3 -> Adreno image)
  *       -> bin/kudacc-v3d <sidecar> -o <v3d>    (QPU -> v3d image)
+ *       -> bin/kudacc-vk <sidecar> -o <kvk>     (Vulkan 1.1 SPIR-V -> kvk image)
  *       -> kfatbin pack (default) / plain cubin (-cubin) / fatbin (-fatbin)
  *
  * M1 is device compilation only: -c / default host link mode is M2, -ptx is

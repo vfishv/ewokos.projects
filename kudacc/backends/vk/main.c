@@ -1,17 +1,20 @@
 /*
- * backends/vk/main.c - kudacc-vk: Vulkan 1.1 SPIR-V backend for kudacc.
+ * backends/vk/main.c - kudacc-vk: portable Vulkan 1.1 SPIR-V backend for kudacc.
  *
  * Consumes the kmeta sidecar emitted by kudacc (GLSL ES 3.10 + parameter/shape
- * metadata), rewrites each compute shader to Vulkan 1.1 GLSL 450 (with
- * specialization-constant local_size and a single layout(push_constant) block),
- * compiles via glslc to SPIR-V, and packs a portable KVK1 image (.kvk) that
- * runs on Lisuan 7G100 (macOS ls-vk-bridge / Linux libvulkan_gf.so), AMD RX
- * 6600 (MoltenVK), or any Vulkan 1.1 compute device.
+ * metadata), validates it against the kmeta semantic contract (C01..C15),
+ * rewrites each compute shader to Vulkan 1.1 GLSL 450 (with specialization-
+ * constant local_size and a single layout(push_constant) block), compiles via
+ * glslc to SPIR-V, and packs a portable KVK1 image (.kvk) for any Vulkan 1.1
+ * compute device.
  *
  * Usage: kudacc-vk <input.kmeta> -o <output.kvk>
  */
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -23,6 +26,7 @@
 #include <unistd.h>
 
 #include "kmeta.h"
+#include "kmeta_contract.h"
 #include "vk_kuda_image.h"
 
 struct strbuf {
@@ -138,7 +142,10 @@ static int classify_pc_field(const char *name, uint16_t *kind_out, uint16_t *ord
  *     {
  *         sY += subgroupShuffleDown(sY, uint(sX));
  *     }
- * into a single hardware `sY = subgroupAdd(sY);` instruction.
+ * into `subgroupAdd(sY)` when `gl_SubgroupSize == 32u`, keeping the original
+ * shuffle-down loop for other subgroup widths (e.g. wave64) so two warps are
+ * never summed together.  Because `gl_SubgroupSize` is subgroup-uniform, GPU
+ * drivers constant-fold the branch to zero overhead on 32-wide hardware.
  */
 static int match_shfl_for_hdr(const char *t, char iv[32])
 {
@@ -223,10 +230,17 @@ static char *rewrite_subgroup_add(const char *body, int *out_used)
                 match_shfl_add_stmt(t2, iv, acc)) {
                 size_t ind = (size_t)(t0 - lines[i]);
                 sb_append(&sb, lines[i], ind);
+                sb_puts(&sb, "if (gl_SubgroupSize == 32u) { ");
                 sb_puts(&sb, acc);
                 sb_puts(&sb, " = subgroupAdd(");
                 sb_puts(&sb, acc);
-                sb_puts(&sb, ");\n");
+                sb_puts(&sb, "); } else {\n");
+                sb_puts(&sb, lines[i]);     sb_puts(&sb, "\n");
+                sb_puts(&sb, lines[i + 1]); sb_puts(&sb, "\n");
+                sb_puts(&sb, lines[i + 2]); sb_puts(&sb, "\n");
+                sb_puts(&sb, lines[i + 3]); sb_puts(&sb, "\n");
+                sb_append(&sb, lines[i], ind);
+                sb_puts(&sb, "}\n");
                 *out_used = 1;
                 i += 3;
                 continue;
@@ -379,6 +393,11 @@ static int compile_glsl_to_spv(const char *glslc_bin, const char *comp_path,
     }
     int st = 0;
     if (waitpid(pid, &st, 0) < 0) return -1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 127) {
+        fprintf(stderr, "kudacc-vk: '%s' not found (install shaderc glslc or set KUDACC_GLSLC)\n",
+                glslc_bin);
+        return -1;
+    }
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
@@ -406,21 +425,21 @@ int main(int argc, char **argv)
 
     size_t sc_n = 0;
     uint8_t *sc = read_file(in_path, &sc_n);
-    if (sc_n < sizeof(struct kmeta_header)) {
-        fprintf(stderr, "kudacc-vk: truncated sidecar\n");
-        return 1;
+    /* Fail-closed consumer gate: refuse any sidecar violating the kmeta
+     * semantic contract (kmeta_contract.h C01..C15) before compiling it. */
+    {
+        struct kmeta_contract_report rep;
+        if (kmeta_contract_check(sc, sc_n, &rep) != 0) {
+            char det[256];
+            kmeta_contract_format(&rep, det, sizeof det);
+            fprintf(stderr, "kudacc-vk: kmeta contract violation: %s\n", det);
+            free(sc);
+            return 1;
+        }
     }
     struct kmeta_header kh;
     memcpy(&kh, sc, sizeof kh);
-    if (kh.magic != KMETA_MAGIC || kh.version != KMETA_VERSION) {
-        fprintf(stderr, "kudacc-vk: invalid kmeta header\n");
-        return 1;
-    }
     const size_t recs_end = sizeof(kh) + (size_t)kh.kernel_count * sizeof(struct kmeta_kernel);
-    if (recs_end > sc_n) {
-        fprintf(stderr, "kudacc-vk: sidecar records truncated\n");
-        return 1;
-    }
     const char *glsl_base = (const char *)sc + recs_end;
 
     char tmpdir[] = "/tmp/kudacc-vk.XXXXXX";
@@ -472,9 +491,18 @@ int main(int argc, char **argv)
         unlink(comp_path);
         unlink(spv_path);
 
-        if ((spv_lens[i] & 3u) != 0 || spv_lens[i] == 0) {
+        if ((spv_lens[i] & 3u) != 0 || spv_lens[i] < 20u) {
             fprintf(stderr, "kudacc-vk: invalid SPIR-V size %zu for '%s'\n", spv_lens[i], kr.name);
             return 1;
+        }
+        {
+            uint32_t spv_magic = 0;
+            memcpy(&spv_magic, spvs[i], sizeof spv_magic);
+            if (spv_magic != VK_KUDA_SPV_MAGIC) {
+                fprintf(stderr, "kudacc-vk: invalid SPIR-V magic 0x%08x for '%s'\n",
+                        spv_magic, kr.name);
+                return 1;
+            }
         }
         vr->spv_offset = (uint32_t)payload_total;
         vr->spv_bytes  = (uint32_t)spv_lens[i];
