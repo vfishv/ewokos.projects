@@ -21,18 +21,21 @@ DIRS = sdl2 \
 	3dapps \
 	games \
 	apps \
+	xwm \
 	ereader \
 	video \
 	camera \
 	browser \
 	git \
+	kllm \
 	lighttpd \
 	bash \
 	nx11 \
 	re3 \
 	Python \
 	PyTorch \
-	vLLM
+	vLLM \
+	SGLang
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
@@ -87,6 +90,15 @@ vulkan: opengl
 # build_$(ARCH)/$(HW) before projs runs, so apps carries no prerequisites of
 # its own and still installs into rootfs/apps/<name> (launcher paths unchanged).
 
+# xwm (moved here from system/xwin/xwm) holds the optional window-manager
+# variants opencde, mac9 and macosx; misa stays in the system tree as the
+# built-in default.  Like apps, each WM links only the libx/graph/widget and
+# codec archives the system build stages into build_$(ARCH)/$(HW) before projs
+# runs, so xwm carries no prerequisites of its own and still installs the
+# binary into rootfs/sbin/x/xwm/<name> and its pack into usr/x/xwm/<name>
+# (xserverd resolves the x.json "xwm" key and setup enumerates that dir, so
+# the chooser is unchanged).
+
 # sdl2 (moved here from system/xwin/libs/SDL2) stages libSDL2 + the
 # image/mixer/gfx/ttf companions into build_$(ARCH)/$(HW).  It compiles against
 # the libx headers the system build staged before projs runs, so it carries no
@@ -114,6 +126,13 @@ re3: opengl
 PyTorch: Python
 vLLM: Python
 vLLM: PyTorch
+
+# SGLang is a pure-Python package with NO C module of its own: it imports
+# the vllm package (model executor, loaders, tokenizer, sampler), so it
+# installs after vLLM has staged its package + _torch/_vllm extensions
+# into the finished stdlib tree (same ownership-direction idiom as above).
+SGLang: Python
+SGLang: vLLM
 
 # lighttpd links only system SDK archives (libwolfssl/libsocket/libz/libewoksys)
 # that the system build stages before projs runs, and its Makefile rebuilds the
