@@ -545,6 +545,7 @@ static char *rewrite_subgroup_arith(const char *body, int *out_used)
 
     struct const_int_tab ci = {NULL, 0, 0};
     ci_collect(&ci, lines, nlines);
+
     struct strbuf sb = {NULL, 0, 0};
     for (size_t i = 0; i < nlines; i++) {
         const char *t0 = lines[i];
