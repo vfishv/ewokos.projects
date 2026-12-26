@@ -2516,12 +2516,30 @@ static void k_gelu_mul_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr y,
 }
 
 /* y = residual + rmsnorm(x) * gain, T rows sharing the gain row */
+static CUdeviceptr rms_add_scratch;
+static size_t rms_add_scratch_sz;
+
 static void k_rms_add(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
                       CUdeviceptr y, int rows, int cols)
 {
     if (!f_rms_add) {
-        k_rms(x, g, y, rows, cols);
-        k_add(r, y, y, rows * cols);
+        if (r == y || r == x) {
+            /* in-place residual: rmsnorm into y would clobber r before the
+             * add reads it (layer-end scale passes r == y), so stage the
+             * norm in scratch first */
+            size_t need = (size_t)rows * cols * 4;
+            if (rms_add_scratch_sz < need) {
+                if (rms_add_scratch)
+                    CHECK(kuMemFree(rms_add_scratch));
+                CHECK(kuMemAlloc(&rms_add_scratch, need));
+                rms_add_scratch_sz = need;
+            }
+            k_rms(x, g, rms_add_scratch, rows, cols);
+            k_add(r, rms_add_scratch, y, rows * cols);
+        } else {
+            k_rms(x, g, y, rows, cols);
+            k_add(r, y, y, rows * cols);
+        }
         return;
     }
     float eps = cfg->rms_eps;
@@ -5407,6 +5425,7 @@ static void q4e_pf_destroy(void)
         pthread_mutex_unlock(&q4e_pf_mu);
         for (int i = 0; i < q4e_pf_nthreads; i++)
             pthread_join(q4e_pf_threads[i], NULL);
+        q4e_pf_nthreads = 0;
         q4e_pf_running = 0;
     }
     q4e_pf_fg_head = q4e_pf_fg_tail = NULL;
@@ -5420,7 +5439,15 @@ static void q4e_pf_destroy(void)
 static int q4e_pf_init(void)
 {
     const char *t = getenv("LLM_EXPERT_PF_THREADS");
+#ifdef LLM_HOST
     int nt = t ? atoi(t) : 2;
+#else
+    /* EwokOS routes VFS reads through the process-wide path, so worker
+     * threads doing their own fopen/fread/fclose race the main thread and
+     * make close ownership ambiguous; default to the synchronous inline
+     * prefetch on gguf->fp.  LLM_EXPERT_PF_THREADS can still opt in. */
+    int nt = t ? atoi(t) : 0;
+#endif
     if (nt < 0) nt = 0;
     if (nt > Q4E_PF_MAX_THREADS) nt = Q4E_PF_MAX_THREADS;
     q4e_pf_nthreads = nt;
@@ -5428,6 +5455,9 @@ static int q4e_pf_init(void)
     for (int i = 0; i < nt; i++) {
         if (pthread_create(&q4e_pf_threads[i], NULL, q4e_pf_worker, NULL)) {
             q4e_pf_nthreads = i;
+            /* mark running so destroy() stops and joins the threads that
+             * were already created instead of leaking them */
+            q4e_pf_running = 1;
             q4e_pf_destroy();
             return 0;
         }
@@ -8416,6 +8446,11 @@ static void dev_free(int with_batch)
     if (d_zeros) {
         CHECK(kuMemFree(d_zeros));
         d_zeros = 0;
+    }
+    if (rms_add_scratch) {
+        CHECK(kuMemFree(rms_add_scratch));
+        rms_add_scratch = 0;
+        rms_add_scratch_sz = 0;
     }
     if (w_stream_dev[0]) {
         for (int i = 0; i < W_STREAM_RING_MAX; i++) {
