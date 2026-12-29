@@ -235,6 +235,45 @@ int spirv_to_geom_kernels(spirv_module *vmod, const spirv_entry *vs,
 #define SPIRV_GEOM_PIXEL_OWNED      0x1u
 #define SPIRV_GEOM_PIXEL_OWNED_MARK "// pglc_raster:pixel_owned\n"
 
+/* SPIRV_GEOM_SOFT_TEX expresses fragment texture sampling as plain SSBO reads
+ * for backends whose machine compiler has no TMU sampling path (apple/m4
+ * Apple9 reject nir_instr_type_tex).  Each FS sampler becomes a uint[] SSBO
+ * at binding 4+unit holding tightly packed RGBA8 texel words (little-endian
+ * memory order: r=w&0xff, g=w>>8, b=w>>16, a=w>>24), and the kernel emits a
+ * vkSoftSample<unit>(uv) helper that unpacks and filters them in software:
+ * nearest (truncated, matching cpu_raster.c) when uTexLin<unit> == 0,
+ * bilinear clamp-to-edge otherwise.  The host packs uTexW<unit>/uTexH<unit>/
+ * uTexLin<unit> per draw.  Bindings 0..2 stay fb/vout/depth and binding 3 is
+ * the params page on that backend, so at most 3 textures fit under the 8-bit
+ * binding/launch-size caps. */
+#define SPIRV_GEOM_SOFT_TEX         0x2u
+
+/* SPIRV_GEOM_ORDERED_PASS expresses an opaque DEPTH-TESTED draw as two raster
+ * passes of ONE kernel over the same triangle grid.  Apple9 has no shared
+ * memory or barriers, so the default single-pass kernel arbitrates depth with
+ * atomicMin while writing colour unordered: a farther triangle can overwrite a
+ * nearer triangle's colour (frame-varying corruption on the teapot).  The
+ * kernel gains `uniform int uPass`; the backend patches it per dispatch:
+ *   uPass 0 (depth prepass): computes the 24-bit depth, packs it with an 8-bit
+ *     triangle tie-break into one word and atomicMin's it into the depth
+ *     buffer; never runs the FS or touches the framebuffer.
+ *   uPass 1 (colour pass): runs only fragments whose packed word equals the
+ *     depth buffer word (the unique winner of each pixel), then shades, blends
+ *     and writes the framebuffer without touching depth.
+ * layout.geom_tpw is 256 (one-lane-per-triangle, 16x16 local) regardless of
+ * the FS.  The daemon needs geom_kind 6 (two raster jobs, uPass patched). */
+#define SPIRV_GEOM_ORDERED_PASS     0x4u
+
+/* SPIRV_GEOM_PIXEL_ORDERED is the Apple9 sibling of SPIRV_GEOM_PIXEL_OWNED for
+ * draws whose pixel result depends on triangle order (blending, or no depth
+ * test).  local_size 16x16, ONE LANE PER PIXEL, launched over the pixel grid of
+ * the target.  Apple9 rejects shared memory and barriers, so instead of the
+ * shared-memory candidate bin each pixel walks uTriCount in submission order,
+ * resolving every triangle that covers it into local colour/depth words and
+ * writing the framebuffer once.  layout.geom_tpw is 0 and the daemon needs
+ * geom_kind 7 to launch the pixel grid. */
+#define SPIRV_GEOM_PIXEL_ORDERED    0x8u
+
 int spirv_to_geom_kernels_ex(spirv_module *vmod, const spirv_entry *vs,
                              spirv_module *fmod, const spirv_entry *fs,
                              uint32_t flags,
