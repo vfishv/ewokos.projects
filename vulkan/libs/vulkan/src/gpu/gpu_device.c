@@ -134,6 +134,8 @@ const char *vk_gpu_name(void)
     uint32_t v = vkclient_gpu_version();
     if (v == 690u) return "EwokOS GPU (Adreno 690)";
     if (v == 1151u) return "EwokOS GPU (Radeon 8060S)";
+    if (v == 1210u) return "EwokOS GPU (GB10)";
+    if (v == 8132u) return "EwokOS GPU (Apple M4 AGX)";
     return "EwokOS GPU (V3D)";
 }
 
@@ -239,14 +241,24 @@ static gpu_pipeline *gpu_prepare(vk_pipeline *p)
         GPU_DECLINE();
     }
 
-    /* only a 1-D local shape maps onto the V3D CSD workgroup dispatch exactly. */
-    if (gp->info.local_size[1] != 1u || gp->info.local_size[2] != 1u ||
-        gp->info.local_size[0] == 0u || gp->info.local_size[0] > 256u) {
-        fprintf(stderr, "vulkan-gpu: '%s' local shape (%u,%u,%u) not 1-D offloadable\n",
-                e->name, gp->info.local_size[0], gp->info.local_size[1],
-                gp->info.local_size[2]);
-        free(glsl);
-        GPU_DECLINE();
+    /* V3D CSD only maps a 1-D local shape; the M4 AGX (8132) runs the baked
+     * 2-D/3-D workgroup shape natively.  The lane product rides the
+     * transport's wg_size cap (256) on every backend. */
+    gpu_ver = vkclient_gpu_version();
+    {
+        uint32_t ls0 = gp->info.local_size[0];
+        uint32_t ls1 = gp->info.local_size[1];
+        uint32_t ls2 = gp->info.local_size[2];
+        uint32_t lanes = ls0 * ls1 * ls2;
+        int shape_ok = (gpu_ver == 8132u)
+            ? (lanes != 0u && lanes <= 256u)
+            : (ls1 == 1u && ls2 == 1u && ls0 != 0u && ls0 <= 256u);
+        if (!shape_ok) {
+            fprintf(stderr, "vulkan-gpu: '%s' local shape (%u,%u,%u) not offloadable\n",
+                    e->name, ls0, ls1, ls2);
+            free(glsl);
+            GPU_DECLINE();
+        }
     }
 
     /* 1b. disk cache.  A previous launch already compiled this exact generated
@@ -258,7 +270,6 @@ static gpu_pipeline *gpu_prepare(vk_pipeline *p)
      *     rejects (a wire-format change that did not bump the backend's
      *     pglc_blob_format_version()) is discarded rather than fatal: control
      *     falls through to the real compile below, whose store overwrites it. */
-    gpu_ver = vkclient_gpu_version();
     key = vk_gpu_cache_key(glsl, NULL);
     rec = vk_gpu_cache_load(gpu_ver, VK_GPU_CACHE_COMPUTE, key);
     if (rec) {
@@ -679,19 +690,27 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
         GFX_DECLINE();   /* no vertex shader: nothing to offload */
     }
 
-    /* 1. generate the two GLSL ES 3.10 compute kernels from VS (+ optional FS). */
-    if (spirv_to_geom_kernels((spirv_module *)vmod, ve, (spirv_module *)fmod, fe,
-                              &kern, err, sizeof(err)) != 0) {
+    /* 1. generate the two GLSL ES 3.10 compute kernels from VS (+ optional FS).
+     *    On Adreno 690 a BLENDED draw requests the PIXEL-OWNED raster shape:
+     *    the daemon launches a pixel grid and each pixel resolves its own
+     *    triangles in submission order, so overlapping blended triangles
+     *    cannot race on the framebuffer (the cooperative per-triangle shape
+     *    runs its workgroups unordered -- proven on-device to corrupt the
+     *    ImGui overlay).  Other backends keep the default shapes. */
+    gpu_ver = vkclient_gpu_version();
+    if (spirv_to_geom_kernels_ex((spirv_module *)vmod, ve, (spirv_module *)fmod, fe,
+                                 (gpu_ver == 690u && p->blend_enable) ?
+                                     SPIRV_GEOM_PIXEL_OWNED : 0u,
+                                 &kern, err, sizeof(err)) != 0) {
         fprintf(stderr, "vulkan-gpu: geom kernel generation DECLINED: %.200s\n",
                 err[0] ? err : "(no reason)");
         GFX_CLEANUP();   /* a failed generation may still leave a partial kern */
         GFX_DECLINE();
     }
 
-    gpu_ver = vkclient_gpu_version();
     int fast_color = 0, fast_imgui = 0;
-    if (gpu_ver == 1151u) {
-        if (gfx_src_is_strix_color(&kern.layout)) {
+    if (gpu_ver == 1151u || gpu_ver == 1210u) {
+        if (gpu_ver == 1151u && gfx_src_is_strix_color(&kern.layout)) {
             /* geom_xform_color + geom_raster: opaque, depth LESS+write,
              * unculled, pre-coloured vertices (two float4 streams). */
             if (p->cull_mode != VK_CULL_MODE_NONE || !p->depth_test_enable ||
@@ -796,10 +815,15 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
      *    whose 64 lanes tile each triangle's bbox.  The wide grid is the whole
      *    perf point for a mesh (the CSD charges ~3us of fixed overhead PER
      *    workgroup); the cooperative shape is the perf point for the few huge
-     *    triangles of a GUI overlay.  A nonzero geom_tpw MUST equal the raster
-     *    local_size product or the daemon declines the program -- the transpiler
-     *    guarantees both.  A VS with no inputs reports attr_stride 0; the blob
-     *    field must be >= 1 (the daemon validates [1,64]), and the generated
+     *    triangles of a GUI overlay.  On Adreno 690 a BLENDED draw instead uses
+     *    the PIXEL-OWNED shape (see spirv_to_glsl.h): geom_tpw = 256 with a 16x16
+     *    raster, but the marker in the source makes the compiler serialize a
+     *    pixel-owned blob, so the daemon launches a pixel grid over the dispatch
+     *    window and each lane owns one framebuffer pixel -- ordered blending
+     *    without the per-triangle workgroup race.  A nonzero geom_tpw MUST equal
+     *    the raster local_size product or the daemon declines the program -- the
+     *    transpiler guarantees both.  A VS with no inputs reports attr_stride 0;
+     *    the blob field must be >= 1 (the daemon validates [1,64]), and the generated
      *    kernel reads no vattr in that case, so a 1-float dummy stride is staged. */
     memset(&opts, 0, sizeof(opts));
     if (fast_color) {
@@ -1397,7 +1421,11 @@ static VkResult gpu_dispatch(vk_command_buffer *cb, vk_draw_ctx *dc,
     }
 
     wg[0] = gx; wg[1] = gy; wg[2] = gz;
-    rc = vk_kernel_dispatch(gp->handle, wg, gp->info.local_size[0],
+    /* wg_size is the workgroup lane product (== local_size[0] for the 1-D
+     * shapes every non-AGX backend accepts). */
+    rc = vk_kernel_dispatch(gp->handle, wg,
+                            gp->info.local_size[0] * gp->info.local_size[1] *
+                            gp->info.local_size[2],
                             arg_host, arg_size, arg_shm, nargs, unif, num_unif);
     free(unif);
 
@@ -2013,6 +2041,11 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         v4[0] = (uint32_t)scx; v4[1] = (uint32_t)scy;
         v4[2] = (uint32_t)scw; v4[3] = (uint32_t)sch;
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uScissor", v4, 4);
+        /* pixel-owned raster: framebuffer origin of the launch window (the
+         * daemon's grid starts at 0 inside the window); other shapes do not
+         * reflect this name and gfx_pack skips it */
+        v4[0] = (uint32_t)scx; v4[1] = (uint32_t)scy;
+        gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uDispatchOffset", v4, 2);
         v4[0] = depth_on ? 1u : 0u;
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uDepthFunc", v4, 1);
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uDepthWrite", v4, 1);
@@ -2048,6 +2081,25 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             GFX_CPU();
     }
 
+    {   /* TEMP-DIAG: the client's own view of the packed xform region */
+        static int dbg_left = 3;
+        if (dbg_left > 0 && !fast_imgui && unif) {
+            FILE *df = fopen("/tmp/vk.dbg", "a");
+            dbg_left--;
+            if (df) {
+                uint32_t q;
+                fprintf(df, "xf_dwords=%u rs_dwords=%u nxf=%u nverts=%u\n",
+                        gp->xf_dwords, gp->rs_dwords, gp->nxf_bindings, nverts);
+                for (q = 0; q < gp->nxf_bindings; q++)
+                    fprintf(df, " b[%u] %s off=%u n=%u\n", q, gp->xf_bindings[q].name,
+                            gp->xf_bindings[q].dword_offset,
+                            gp->xf_bindings[q].num_components);
+                for (q = 0; q < gp->xf_dwords; q++)
+                    fprintf(df, " u[%u]=%08x\n", q, unif[q]);
+                fclose(df);
+            }
+        }
+    }
     /* ---- dispatch the two passes over the g2dd PGL verbs ---- */
     rc = vk_gfx_draw(gp->handle, fb_host, rt_w, rt_h, fb_stride,
                      (cim->mem && cim->mem->gfx_shm > 0) ? cim->mem->gfx_shm : 0,
@@ -2055,6 +2107,39 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                      first_frame, clear_rgba, clear_z,
                      ntex ? tex : NULL, ntex, fast_imgui ? 1 : 0,
                      scx, scy, scw, sch);
+    {   /* TEMP-DIAG: did the GPU raster actually write the color target?
+         * Sample fb_host after the synchronous draw; corner pixel is the
+         * clear reference (avoids byte-order assumptions). */
+        static int fbdbg_left = 6;
+        if (fbdbg_left > 0 && !fast_imgui && fb_host) {
+            FILE *df = fopen("/tmp/vk.dbg", "a");
+            fbdbg_left--;
+            if (df) {
+                const uint8_t *fb = (const uint8_t *)fb_host;
+                uint32_t corner = 0, nz = 0, tot = 0, q, r;
+                memcpy(&corner, fb, 4);
+                fprintf(df, "FB rt=%ux%u stride=%u rc=%d corner=%08x\n",
+                        rt_w, rt_h, fb_stride, rc, corner);
+                for (q = 0; q < 8; q++) {
+                    uint32_t py = rt_h * (q + 1) / 9;
+                    uint32_t px = rt_w * (q + 1) / 9;
+                    uint32_t pxv = 0;
+                    memcpy(&pxv, fb + (size_t)py * fb_stride + (size_t)px * 4, 4);
+                    fprintf(df, "  fb[%u,%u]=%08x\n", px, py, pxv);
+                }
+                for (q = 0; q < rt_h; q += 8) {
+                    for (r = 0; r < rt_w; r += 8) {
+                        uint32_t pxv = 0;
+                        memcpy(&pxv, fb + (size_t)q * fb_stride + (size_t)r * 4, 4);
+                        tot++;
+                        if (pxv != corner) nz++;
+                    }
+                }
+                fprintf(df, "  nonclear=%u/%u\n", nz, tot);
+                fclose(df);
+            }
+        }
+    }
     free(unif);
 #undef GFX_CPU
 
