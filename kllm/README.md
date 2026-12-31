@@ -29,6 +29,37 @@ The original Qwen4-specific path (hyper-connections, MoE, QSA indexer,
 DeltaNet, PLE) remains in the tree and compiles; its legacy backend operations
 are not implemented by the dense-scoped KUDA backend.
 
+## Loading a GGUF from standard input
+
+On the host and on EwokOS, `--stdin-gguf BYTES` reads one complete GGUF v3
+file into memory. This lets a remote machine run a model without storing a
+copy on its filesystem. Use the exact decimal file size and a nonempty
+`--prompt` or `-p`. The CLI stops reading after that many bytes, even if the
+sender keeps the pipe open.
+
+```sh
+model=/path/to/model.gguf
+bytes=$(wc -c < "$model" | tr -d ' ')
+projects/kllm/host/kllm --backend cpu --stdin-gguf "$bytes" -p "Hello" < "$model"
+
+# To send the same file to a board, set TARGET to its SSH destination.
+ssh -T "$TARGET" "/bin/kllm --backend cpu --stdin-gguf $bytes -p Hello" < "$model"
+```
+
+The examples select CPU explicitly. Backend defaults and device requirements
+are unchanged. Allow RAM for the entire file, tokenizer, KV cache and working
+buffers, plus any storage the selected backend needs for uploaded weights.
+Transfer finishes before inference starts.
+
+Use this option on its own as the model source. It conflicts with a model
+path, `--fetch`, `--shard`, `--ple-shard` and `--pack`, including paths set by
+`KLLM_SHARD`, `KLLM_PLE_SHARD` or `KLLM_PACK`.
+
+After building the host binary, run
+`python3 projects/kllm/scripts/test_stdin_gguf.py "$model"` to check argument
+handling and compare file and stdin output on a supported dense model.
+Omit the model to run only the input checks.
+
 ## Layout
 
 | Path | Content |
@@ -126,6 +157,30 @@ gate (`gemma_ple_gate_2560`), uses native BF16 GEMV for
 matrices are repacked+uploaded in 4096-row tiles, so the host staging
 footprint stays small (Gemma4's 1.8 GiB PLE table is read one 7392-byte row per
 token directly from the file).
+
+## Raspberry Pi 5 CPU baseline
+
+With the EwokOS AArch64 SDK built for the Pi, run this from the EwokOS root.
+
+```sh
+make -C projects/kllm ARCH=aarch64 HW=raspi5
+file system/build_aarch64/raspi5/rootfs/bin/kllm
+```
+
+The Pi build defaults to the CPU backend and enables Cortex-A76 integer dot
+products. It needs no GPU image. For a quick check on the board, run
+`/bin/kllm matvec q4 4096 2048 3 2`. For a fixed-length dense benchmark,
+use a local GGUF and pin the thread count.
+
+```sh
+/bin/kllm /models/llama.gguf --raw -p Count --threads 2 --ctx 512 --temp 0 -n 65 --ignore-eos --quiet
+```
+
+Expect `device: cpu reference`. For this fixed-length run, the shared CLI
+reports all 65 outputs on its `decode:` line. Prefill produced the first
+one, so the decode timer covers 64 steps. To measure those steps, divide
+64,000 by the elapsed milliseconds on that line. This calculation assumes
+the exact `-n 65 --ignore-eos` options above.
 
 ## Running on Orin Nano
 
